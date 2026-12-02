@@ -31,6 +31,8 @@ app = typer.Typer(
 )
 
 SERVICE_USER = "offgit"
+# /etc/offgit is root:offgit 0750: an admin can stat the directory but not files inside it.
+SERVER_CONFIG_DIR = Path("/etc/offgit")
 # Commands that touch the store/data dir and therefore must run as the service user.
 STORE_COMMANDS = frozenset(
     {
@@ -50,7 +52,11 @@ def _maybe_reexec_as_service_user(command: str | None) -> None:
         pw = pwd.getpwnam(SERVICE_USER)
     except KeyError:
         return
-    if os.geteuid() == pw.pw_uid or not Path("/etc/offgit/server.toml").exists():
+    try:
+        installed = SERVER_CONFIG_DIR.is_dir()
+    except OSError:
+        installed = False
+    if os.geteuid() == pw.pw_uid or not installed:
         return
     exe = sys.argv[0] if os.path.isabs(sys.argv[0]) else shutil.which(sys.argv[0])
     if not exe:

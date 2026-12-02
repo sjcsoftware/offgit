@@ -311,3 +311,37 @@ def test_installer_forces_readable_app_files() -> None:
     body = script[script.index("main() {") :]
     assert body.index("umask 022") < body.index("WITH_BACKUP_TOOLS=0")  # set first thing in main
     assert 'chmod -R a+rX,go-w "${APP_DIR}"' in script
+
+
+def test_admin_reexec_with_private_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (caught by the CI server job before 0.1.4): an admin cannot stat files in
+    /etc/offgit (0750 root:offgit); the re-exec check must not crash and must re-exec."""
+    import pwd
+
+    from offgit.server import cli as server_cli
+
+    if os.geteuid() == 0:
+        pytest.skip("root can always stat")
+    conf = tmp_path / "etc-offgit"
+    conf.mkdir()
+    (conf / "server.toml").write_text("")
+    conf.chmod(0o000)  # like /etc/offgit as seen by an admin: nothing inside is reachable
+    fake = pwd.struct_passwd(
+        ("offgit", "*", os.geteuid() + 4242, 0, "", "/var/lib/offgit", "/bin/sh")
+    )
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: fake)
+    monkeypatch.setattr(server_cli, "SERVER_CONFIG_DIR", conf)
+    monkeypatch.delenv("OFFGIT_SERVER_CONFIG", raising=False)
+    monkeypatch.setattr(server_cli.sys, "argv", ["/usr/local/bin/offgitd", "verify"])
+    calls: list[list[str]] = []
+    monkeypatch.setattr(server_cli.os, "execvp", lambda f, argv: calls.append(argv))
+    try:
+        server_cli._maybe_reexec_as_service_user("verify")
+    finally:
+        conf.chmod(0o700)
+    assert calls == [["sudo", "-u", "offgit", "-H", "--", "/usr/local/bin/offgitd", "verify"]]
+    calls.clear()
+    server_cli._maybe_reexec_as_service_user("add")  # non-store commands never re-exec
+    assert calls == []
