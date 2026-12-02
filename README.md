@@ -1,257 +1,142 @@
+<div align="center">
+
 # offgit
 
-**Versioned synchronization for files Git ignores.**
+[![CI](https://github.com/sjcsoftware/offgit/actions/workflows/ci.yml/badge.svg)](https://github.com/sjcsoftware/offgit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/sjcsoftware/offgit?include_prereleases)](https://github.com/sjcsoftware/offgit/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 
-offgit keeps an explicit allowlist of Git-ignored files such as `AGENTS.md`, `PLAN.md`,
-`TASKS.md`, `BUGS.md` or local architecture notes in sync between your machines. It does this
-through an authoritative server you own (for example a Raspberry Pi on your Tailscale network),
-and the server makes encrypted, versioned off-site backups. Files stay plain regular files at
-their original paths. There are no symlinks, nested repositories, or parallel directories, and
-Git never sees them.
+[![Server](https://img.shields.io/badge/Server-Linux-FCC624?logo=linux&logoColor=black)](docs/server-setup.md)
+[![Client](https://img.shields.io/badge/Client-macOS%20%7C%20Linux-000000)](#install)
+
+### Versioned sync for files Git ignores.
+
+`AGENTS.md`, `PLAN.md`, `TODO.md`: kept in sync across your machines, never committed.
+
+[Install](#install) · [Quick Start](#quick-start) · [How it works](#how-it-works) · [Docs](#docs)
+
+</div>
+
+---
 
 ```sh
-# once per machine
-offgit configure --host pi5 --user offgit --identity ~/.ssh/offgit_ed25519
-# workstation, at the root of a Git clone
-offgit init -f AGENTS.md PLAN.md TASKS.md BUGS.md
-offgit push
-# laptop, same remote, any local directory name: no init needed
-git pull && offgit pull
-offgit status
+offgit init -f AGENTS.md PLAN.md     # once, at the root of a Git clone
+offgit push                          # end of session
+offgit pull                          # on any other clone of the same remote
 ```
 
-- **Pi is authoritative.** `push` and `pull` talk only to your server, over SSH. Cloud storage is
-  for disaster recovery and never takes part in normal sync. If the Pi is offline you get a
-  clear error (exit 3), never a fallback.
-- **Nothing is overwritten silently.** offgit does a three-way comparison (last verified base,
-  local, server) per file. When both sides changed, the whole command stops and touches nothing.
-  You resolve explicitly with `--prefer-local` or `--prefer-remote`, and the displaced content is
-  kept (server history, or a Git-private recovery copy).
-- **Exact bytes.** Files are hashed with SHA-256. CRLF, binary content and empty files are
-  preserved exactly. offgit never looks at mtimes.
-- **Small and boring.** Python, SQLite, OpenSSH, Git. No daemon, no HTTP API, no open ports, no
-  Docker, no web UI.
-
-> Status: 0.1.0 (alpha). Built for one trusted owner with several devices and small text
-> documents. It is not general-purpose cloud storage and not multi-tenant.
-
-## Contents
-
-- [Install](#install)
-- [Commands](#commands)
-- [Output and exit codes](#output-and-exit-codes)
-- [How it works](#how-it-works)
-- [Limitations](#limitations)
-- [Uninstall](#uninstall)
-- [Development](#development)
-- Docs: [architecture](docs/architecture.md) · [protocol](docs/protocol.md) ·
-  [server setup](docs/server-setup.md) · [backup and recovery](docs/backup-and-recovery.md) ·
-  [security](docs/security.md) · [design decisions](docs/decisions.md) ·
-  [test report](docs/testing.md) · [changelog](CHANGELOG.md)
+> [!IMPORTANT]
+> **Your own server is the source of truth.** offgit talks only to a machine you own (e.g. a
+> Raspberry Pi on Tailscale) over SSH. There's no cloud fallback and no silent overwrite: if both
+> sides changed a file, nothing is touched until you choose.
 
 ## Install
 
-### Client (Ubuntu workstation, macOS on Apple Silicon or Intel)
+| Side | Install | Platform | Requires |
+|---|---|---|---|
+| **Client** | `offgit` | macOS or Linux | Python ≥ 3.11, Git, OpenSSH |
+| **Server** | `offgit-server` | Linux (Ubuntu 24.04, arm64 / x86-64) | Python ≥ 3.11, OpenSSH server |
 
-Requires Python ≥ 3.11, Git and OpenSSH. offgit is not on PyPI yet, so install it from a checkout:
-
-```sh
-git clone https://github.com/sjcsoftware/offgit.git
-cd offgit
-uv tool install .            # or: pipx install .
-offgit --version
-```
-
-Create a dedicated SSH key for this device, so you can revoke it on its own later:
+**Client**
 
 ```sh
-ssh-keygen -t ed25519 -f ~/.ssh/offgit_ed25519 -C "$(hostname -s)-offgit"
+uv tool install offgit       # or: pipx install offgit
 ```
 
-Upgrade later with `git pull && uv tool install --reinstall .`.
-
-### Server (Raspberry Pi 5 / Ubuntu 24.04, arm64 or x86-64)
-
-On the Pi, as your normal admin account:
+**Server**
 
 ```sh
-git clone https://github.com/sjcsoftware/offgit.git
-cd offgit
-sudo deploy/install-server.sh --dry-run     # review what it will do
-sudo deploy/install-server.sh               # add --with-backup-tools for restic + rclone
+git clone https://github.com/sjcsoftware/offgit.git && cd offgit
+sudo deploy/install-server.sh          # --with-backup-tools adds restic + rclone
 ```
 
-The installer is idempotent. It creates the unprivileged `offgit` user (no sudo, key-only), a
-root-owned virtualenv at `/opt/offgit/venv`, private data in `/var/lib/offgit`, and
-`/etc/offgit/server.toml`. It never touches your firewall, Tailscale, `sshd_config` or existing
-keys. Then authorize each client key, with one line per device in
-`/var/lib/offgit/.ssh/authorized_keys`:
+This creates a no-sudo `offgit` user, `/opt/offgit/venv`, and `/var/lib/offgit`. It never
+touches your firewall, Tailscale, or `sshd_config`. [Server setup →](docs/server-setup.md)
 
-```
-restrict,command="/opt/offgit/venv/bin/offgit-server rpc" ssh-ed25519 AAAA... workstation-offgit
-```
+## Quick Start
 
-Verify the Pi's host key fingerprint on its console (`ssh-keygen -lf
-/etc/ssh/ssh_host_ed25519_key.pub`), add it to each client's `known_hosts`, then on each client run:
-
+> Server (once per client device)
 ```sh
+# authorize the device's dedicated key, locked to the RPC command
+echo 'restrict,command="/opt/offgit/venv/bin/offgit-server rpc" ssh-ed25519 AAAA... laptop' \
+  | sudo tee -a /var/lib/offgit/.ssh/authorized_keys
+```
+
+> Client
+```sh
+# 1) Connect (the host key must already be in known_hosts)
 offgit configure --host pi5 --user offgit --identity ~/.ssh/offgit_ed25519
 offgit doctor
-```
 
-Full walkthrough, including Tailscale names, ACLs and Tailscale SSH: [docs/server-setup.md](docs/server-setup.md).
-Optional encrypted Google Drive backups with restic and rclone: [docs/backup-and-recovery.md](docs/backup-and-recovery.md).
+# 2) First machine: register ignored files
+cd ~/projects/myapp
+offgit init -f AGENTS.md PLAN.md TASKS.md
+
+# 3) Other machines: no init, the Git remote identifies the project
+cd ~/Developer/myapp && git pull && offgit pull
+
+# 4) Day to day
+offgit status
+offgit push
+```
 
 ## Commands
 
-Project commands must run from the **top-level directory** of a Git working tree. offgit never
-walks up to a parent directory.
-
-| Command | What it does |
+| Command | Does |
 |---|---|
-| `offgit configure --host H [--user U] [--port N] [--identity KEY] [--no-check]` | Write `~/.config/offgit/config.toml` (mode 0600) after testing the connection. A failed test leaves the old config untouched. |
-| `offgit init -f FILE...` | Register the project and upload the selected **existing, untracked, Git-ignored** files in one server transaction. Refuses if the project already exists. |
-| `offgit push [--dry-run] [--prefer-local FILE...] [--yes]` | Upload files changed locally. Never downloads, never deletes, never unregisters. |
-| `offgit pull [--dry-run] [--prefer-remote FILE...] [--yes]` | Download server changes and restore missing files. Never overwrites local-only work. Downloads are staged and verified before any write. |
-| `offgit sync [--dry-run]` | Both directions with the same planner: preflight, commit uploads (compare-and-swap), then apply downloads. |
-| `offgit status [--json]` | Per file: in sync / local ahead / remote ahead / conflict / missing / unregistered / unsafe, plus server revision and backup health. Read-only. |
-| `offgit diff [FILE...]` | Unified diff server → local (`-` server, `+` local). Binary files get a summary only. Read-only. |
-| `offgit list` | Registered paths with sizes and short hashes. |
-| `offgit add FILE...` | Register more files. Never overwrites an existing registration. |
-| `offgit remove FILE... [--yes]` | Unregister on the server for all devices. Local files and history are kept. |
-| `offgit history [FILE] [--limit N]` | Recent server revisions. |
-| `offgit restore FILE --revision N [--yes]` | Publish an old version as a **new** revision. Local files are untouched; run `offgit pull` afterwards. |
-| `offgit rebaseline [--yes]` | After a server restore (epoch change): rebuild bases from equal content only. Never pushes. |
-| `offgit projects` | All projects on the server (identity, revision, counts). |
-| `offgit doctor` | Checks Git, SSH, config, server protocol and latency, identity, and backup health. |
+| `push` / `pull` / `sync` | Upload local changes / download server changes / both. `--dry-run` changes nothing. |
+| `status` / `diff` / `list` | Per-file state, unified diff server → local, and registered files. Read-only. |
+| `add` / `remove` | Register more files, or unregister for all devices (local files kept). |
+| `history` / `restore FILE -r N` | Revision log, and republish an old version as a new revision. |
+| `push --prefer-local F` / `pull --prefer-remote F` | Resolve a conflict explicitly; the other side's copy is kept. |
+| `rebaseline` | Re-verify after the server was restored from backup. |
 
-Global flags: `--json` (one machine-readable document on stdout), `--no-color` (`NO_COLOR` is
-also honored), `-v/--verbose`, `-q/--quiet`, `--remote NAME` (defaults to `origin`; the choice is
-remembered per worktree). Confirmations never prompt in `--json` mode or without a TTY, so pass `--yes`.
-
-Server administration (`sudo -u offgit /opt/offgit/venv/bin/offgit-server ...`): `init-store`,
-`verify`, `info`, `projects`, `export`, `snapshot`, `backup-init`, `backup`, `backup-status`,
-`backup-forget`, `backup-check`, `restore`, `migrate`.
-
-## Output and exit codes
-
-Real output (from the test environment):
-
-```
-$ offgit init -f AGENTS.md PLAN.md TASKS.md
-Repository: github.com/reflopai/reflop
-Server: pi5 (SSH)
-✓ AGENTS.md  uploaded
-✓ PLAN.md    uploaded
-✓ TASKS.md   uploaded
-✓ Registered 3 files · revision 1
-
-$ offgit push
-Repository: github.com/reflopai/reflop
-Server: pi5 (SSH)
-– AGENTS.md  unchanged
-✓ PLAN.md    updated
-– TASKS.md   unchanged
-• Committed on the server; cloud backup runs separately on the server
-✓ Pushed 1 file · revision 1 → 2
-
-$ offgit pull        # on a clone that already had a different PLAN.md
-Repository: github.com/reflopai/reflop
-Server: pi5 (SSH)
-✗ PLAN.md  no common base: local file differs from the server copy
-• Resolve explicitly with 'offgit push --prefer-local FILE' or 'offgit pull --prefer-remote FILE' after reviewing the diff
-✗ No files changed. Inspect: offgit diff PLAN.md
-```
-
-| Exit | Meaning |
-|---|---|
-| 0 | Success or no-op. `status` reports unsynchronized files as data, not as failure. |
-| 1 | Unexpected internal or local I/O failure |
-| 2 | Usage, configuration, invalid path, wrong directory, unsafe file, not registered |
-| 3 | Connectivity, authentication, host key, protocol, timeout, server-side failure |
-| 4 | Unresolved conflict, or the server kept changing (stale compare-and-swap after retries) |
-| 5 | Partial or unknown mutation outcome, or recovery required (e.g. server epoch changed) |
-
-A push or pull that succeeds but skips opposite-direction or missing files ends in a yellow
-summary and `"fully_synchronized": false` in JSON, never a green "all synced".
+Every command takes `--json`. Exit codes: `0` ok · `2` usage · `3` server unreachable · `4` conflict · `5` partial or recovery needed.
 
 ## How it works
 
-- **Identity.** `git remote get-url origin` is normalized, so `https://github.com/o/r.git`,
-  `git@github.com:o/r.git` and `ssh://git@github.com/o/r` all become `github.com/o/r`.
-  Credentials are stripped. The project key is `sha256("offgit:v1:" + identity)`. SSH host
-  aliases such as `github-work` are only equated to `github.com` if you map them explicitly
-  (`offgit configure ... --host-alias github-work=github.com`).
-- **Selection.** Only exact registered paths are eligible. Each must be untracked and ignored
-  according to Git itself (`git check-ignore`, `git ls-files`), which is checked again before
-  every read and every write. offgit never edits ignore files. On a new clone without the
-  ignore rule, it tells you the exact line to add to `.git/info/exclude`.
-- **Client state** lives in `$(git rev-parse --absolute-git-dir)/offgit/`, invisible to `git
-  status`. It holds verified bases, the advisory lock, a pending-request record, and recovery
-  journals with exact pre-write copies.
-- **Server state** is a single SQLite database (WAL, `synchronous=FULL`, foreign keys). It holds
-  immutable full manifests per revision, content-addressed blobs, tombstones and idempotency
-  records. Every mutation is one `BEGIN IMMEDIATE` transaction with a compare-and-swap on the
-  project revision.
-- **Transport.** One JSON request and one JSON response per `ssh` invocation, both bounded and
-  strictly validated. The server key is forced to `offgit-server rpc` by `authorized_keys`.
-- **Unknown outcomes.** If the connection drops after a mutation was sent, offgit records it.
-  The next command asks the server to *settle* that request ID atomically: either it committed
-  (and local bases advance) or it is now permanently abandoned. Payloads are never resent with
-  stale bytes.
+| Piece | What happens |
+|---|---|
+| **Identity** | `https://github.com/o/r`, `git@github.com:o/r.git` and `ssh://…` all map to `github.com/o/r`. Credentials are stripped. |
+| **Selection** | Exact paths only, each one untracked *and* ignored according to Git itself. Checked again before every read and write. |
+| **Sync** | Three-way compare per file (last common base, local, server) by SHA-256. No mtimes, no newline changes, binary-safe. |
+| **Server** | One SQLite file. Every change is one transaction with compare-and-swap, and full history is kept. |
+| **Transport** | One JSON request per `ssh` call to a forced command. No daemon, no open port. |
+| **Local state** | Lives in `.git/offgit/`, so `git status` stays clean. |
 
-Details: [docs/architecture.md](docs/architecture.md).
+## Backups
 
-## Limitations
+The server makes hourly, encrypted, versioned backups to Google Drive with restic + rclone.
+Clients never talk to the cloud. [Backup & restore →](docs/backup-and-recovery.md)
 
-- One trusted owner. There are no per-user ACLs, and device labels are advisory.
-- Small files only. Defaults: 8 MiB per file, 32 MiB per project, 256 paths. Paths with glob
-  metacharacters (`* ? [ ]`), backslashes or non-NFC Unicode are rejected.
-- Branches and worktrees of the same remote share one registry. Per-branch documents are out of
-  scope.
-- Repository renames and transfers are not followed automatically; see
-  [server-setup.md#renames](docs/server-setup.md#renames).
-- There is no filesystem transaction across several local files. Each file write is atomic, and
-  an interrupted multi-file pull is journaled and recovered on the next run.
-- Concurrent editors are protected only best-effort: offgit re-hashes immediately before
-  replacing a file, but a write landing in the last microseconds can still race. See
-  [docs/security.md](docs/security.md).
-- Server history is kept forever. There is no history garbage collection in v1
-  (`offgit-server info` shows usage).
+> [!WARNING]
+> **Limitations**
+> - One owner, several devices. Every authorized key can access every project.
+> - Small files: 8 MiB per file, 32 MiB and 256 paths per project by default.
+> - All branches and worktrees of a remote share one set of files.
+> - Repository renames aren't followed automatically.
+>
+> [Security & residual risks](docs/security.md)
 
-## Uninstall
+## Docs
 
-Uninstalling never deletes your documents or the server data.
-
-```sh
-# client: remove the tool; your files stay where they are
-uv tool uninstall offgit          # or: pipx uninstall offgit
-# optional: per-worktree metadata (bases, recovery copies) lives in .git/offgit/
-#           inspect .git/offgit/recovery/ before removing it by hand
-# optional: rm ~/.config/offgit/config.toml
-
-# server: stop backups and remove the application; data in /var/lib/offgit is kept
-sudo systemctl disable --now offgit-backup.timer offgit-backup-retention.timer
-sudo rm -f /etc/systemd/system/offgit-backup*.{service,timer} && sudo systemctl daemon-reload
-sudo rm -rf /opt/offgit
-# deleting /var/lib/offgit (database, history, backup secrets) is a separate, explicit decision
-```
+- [Server setup](docs/server-setup.md): install, keys, Tailscale, upgrades
+- [Backup & recovery](docs/backup-and-recovery.md): rclone, restic, retention, restore drill
+- [Architecture](docs/architecture.md) · [Protocol](docs/protocol.md) · [Security](docs/security.md) · [Decisions](docs/decisions.md) · [Test report](docs/testing.md)
 
 ## Development
 
 ```sh
 uv sync --all-groups
-uv run ruff check . && uv run ruff format --check .
-uv run mypy
-uv run pytest
+uv run ruff check . && uv run mypy && uv run pytest
 ```
 
-Tests use temporary directories, real Git repositories, and a real server store. Several suites
-also go through real subprocesses: a fake `ssh` that launches the real `offgit-server rpc`, and
-an unprivileged real `sshd` with a forced-command key when OpenSSH is installed. With `restic` on
-`PATH`, a real restic roundtrip runs too. Nothing touches your real `~/.ssh`, Git config or
-network. See [docs/testing.md](docs/testing.md) for the latest report.
+## Uninstall
 
-## License
+```sh
+uv tool uninstall offgit          # client: your files stay where they are
+sudo rm -rf /opt/offgit           # server app: data in /var/lib/offgit is kept
+```
 
-MIT. See [LICENSE](LICENSE).
+MIT License
