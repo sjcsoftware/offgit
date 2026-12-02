@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly offgit off-site backup
+Documentation=https://github.com/sjcsoftware/offgit/blob/main/docs/backup-and-recovery.md
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=3min
+
+[Install]
+WantedBy=timers.target

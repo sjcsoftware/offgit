@@ -1,0 +1,498 @@
+"""``offgit`` command-line interface."""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Annotated
+
+import typer
+
+from offgit import __version__
+from offgit.client import (
+    Confirm,
+    cmd_add,
+    cmd_diff,
+    cmd_doctor,
+    cmd_history,
+    cmd_init,
+    cmd_list,
+    cmd_projects,
+    cmd_pull,
+    cmd_push,
+    cmd_rebaseline,
+    cmd_remove,
+    cmd_restore,
+    cmd_status,
+    cmd_sync,
+    open_context,
+)
+from offgit.config import (
+    DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_OPERATION_TIMEOUT,
+    DEFAULT_SERVER_BINARY,
+    Config,
+    ServerConfig,
+    load_config,
+    save_config,
+    validate_host,
+    validate_remote_name,
+)
+from offgit.errors import EXIT_INTERNAL, ConfigError, OffgitError
+from offgit.output import Output, Report
+from offgit.transport import RpcClient, SSHTransport, Transport
+
+# Tests may install an in-process transport here; never set in production.
+TRANSPORT_OVERRIDE: Transport | None = None
+
+app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    rich_markup_mode=None,
+    pretty_exceptions_enable=False,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    help="offgit: versioned synchronization for files Git ignores.\n\n"
+    "Run project commands from the top-level directory of a Git working tree.",
+)
+
+
+@dataclass
+class Globals:
+    json: bool = False
+    no_color: bool = False
+    verbose: bool = False
+    quiet: bool = False
+    remote: str | None = None
+
+
+JsonOpt = Annotated[bool, typer.Option("--json", help="Print one machine-readable JSON document.")]
+NoColorOpt = Annotated[bool, typer.Option("--no-color", help="Disable colors (also NO_COLOR).")]
+VerboseOpt = Annotated[bool, typer.Option("--verbose", "-v", help="More diagnostics on stderr.")]
+QuietOpt = Annotated[bool, typer.Option("--quiet", "-q", help="Only problems and the summary.")]
+RemoteOpt = Annotated[
+    str | None,
+    typer.Option("--remote", help="Git remote that identifies the project (default: origin)."),
+]
+DryRunOpt = Annotated[bool, typer.Option("--dry-run", help="Plan only; change nothing.")]
+YesOpt = Annotated[bool, typer.Option("--yes", "-y", help="Confirm without prompting.")]
+
+
+def _version_cb(value: bool) -> None:
+    if value:
+        typer.echo(f"offgit {__version__}")
+        raise typer.Exit(0)
+
+
+@app.callback()
+def _main(
+    ctx: typer.Context,
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version", callback=_version_cb, is_eager=True, help="Show version and exit."
+        ),
+    ] = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    verbose: VerboseOpt = False,
+    quiet: QuietOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    ctx.obj = Globals(json=json_, no_color=no_color, verbose=verbose, quiet=quiet, remote=remote)
+
+
+def _g(
+    ctx: typer.Context,
+    json_: bool = False,
+    no_color: bool = False,
+    verbose: bool = False,
+    quiet: bool = False,
+    remote: str | None = None,
+) -> Globals:
+    base: Globals = ctx.obj or Globals()
+    return Globals(
+        json=base.json or json_,
+        no_color=base.no_color or no_color,
+        verbose=base.verbose or verbose,
+        quiet=base.quiet or quiet,
+        remote=remote or base.remote,
+    )
+
+
+def _confirm(g: Globals) -> Confirm | None:
+    if g.json or not sys.stdin.isatty():
+        return None
+
+    def ask(prompt: str) -> bool:
+        return typer.confirm(prompt, default=False, err=True)
+
+    return ask
+
+
+def _run(g: Globals, command: str, fn: Callable[[Output], Report]) -> None:
+    out = Output(json_mode=g.json, no_color=g.no_color, quiet=g.quiet, verbose=g.verbose)
+    try:
+        report = fn(out)
+    except OffgitError as exc:
+        out.emit_error(command, exc)
+        raise typer.Exit(exc.exit_code) from None
+    except KeyboardInterrupt:
+        out.emit_error(command, OffgitError("Interrupted", code="interrupted"))
+        raise typer.Exit(130) from None
+    except Exception as exc:
+        if os.environ.get("OFFGIT_DEBUG"):
+            raise
+        err = OffgitError(f"Unexpected error: {type(exc).__name__}: {exc}", code="internal_error")
+        out.emit_error(command, err)
+        raise typer.Exit(EXIT_INTERNAL) from None
+    out.emit(report)
+    raise typer.Exit(report.exit_code)
+
+
+def _context(g: Globals):  # type: ignore[no-untyped-def]
+    cfg = load_config()
+    return open_context(cfg, remote=g.remote, transport=TRANSPORT_OVERRIDE)
+
+
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def configure(
+    ctx: typer.Context,
+    host: Annotated[str, typer.Option("--host", help="Server host, Tailscale name or SSH alias.")],
+    user: Annotated[
+        str | None, typer.Option("--user", help="SSH user on the server (e.g. offgit).")
+    ] = None,
+    port: Annotated[int | None, typer.Option("--port", help="SSH port.")] = None,
+    identity: Annotated[
+        str | None, typer.Option("--identity", help="Path to a dedicated SSH private key.")
+    ] = None,
+    server_binary: Annotated[
+        str, typer.Option("--server-binary", help="Absolute path of offgit-server on the server.")
+    ] = DEFAULT_SERVER_BINARY,
+    connect_timeout: Annotated[int, typer.Option("--connect-timeout")] = DEFAULT_CONNECT_TIMEOUT,
+    operation_timeout: Annotated[
+        int, typer.Option("--operation-timeout")
+    ] = DEFAULT_OPERATION_TIMEOUT,
+    device_name: Annotated[
+        str | None, typer.Option("--device-name", help="Advisory device label.")
+    ] = None,
+    default_remote: Annotated[str | None, typer.Option("--default-remote")] = None,
+    alias: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--host-alias", help="Trusted Git host alias mapping ALIAS=HOST (repeatable)."
+        ),
+    ] = None,
+    no_check: Annotated[
+        bool, typer.Option("--no-check", help="Do not test the connection.")
+    ] = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+) -> None:
+    """Write the global client configuration (tests the connection first)."""
+    g = _g(ctx, json_, no_color)
+
+    def run(out: Output) -> Report:
+        try:
+            current = load_config()
+        except ConfigError:
+            current = Config()
+        server = ServerConfig(
+            host=host,
+            user=user,
+            port=port,
+            identity_file=identity,
+            connect_timeout=connect_timeout,
+            operation_timeout=operation_timeout,
+            server_binary=server_binary,
+        )
+        server.validate()
+        cfg = Config(
+            server=server,
+            default_remote=default_remote or current.default_remote,
+            device_name=device_name or current.device_name,
+            host_aliases=dict(current.host_aliases),
+            path=current.path,
+        )
+        for a in alias or []:
+            src, sep, dst = a.partition("=")
+            if not sep:
+                raise ConfigError(f"Invalid --host-alias {a!r}; expected ALIAS=HOST")
+            cfg.host_aliases[validate_host(src.strip()).lower()] = validate_host(
+                dst.strip()
+            ).lower()
+        validate_remote_name(cfg.default_remote)
+        cfg.validate()
+        report = Report(command="configure", server=host)
+        if not no_check:
+            transport = TRANSPORT_OVERRIDE or SSHTransport(server)
+            rpc = RpcClient(transport, device=cfg.device_name, timeout=float(operation_timeout))
+            hello = rpc.call("hello")
+            report.add("connection", f"ok: offgit-server {hello.get('server_version')}", "ok")
+        path = save_config(cfg)
+        report.data["config"] = cfg.sanitized()
+        report.summary = f"Configuration written to {path}" + (
+            " (connection not tested)" if no_check else ""
+        )
+        return report
+
+    _run(g, "configure", run)
+
+
+@app.command()
+def init(
+    ctx: typer.Context,
+    file: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-f",
+            "--file",
+            help="File to register (ignored, untracked). Accepts several after one -f.",
+        ),
+    ] = None,
+    more: Annotated[
+        list[str] | None, typer.Argument(help="More files (after -f).", show_default=False)
+    ] = None,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    verbose: VerboseOpt = False,
+    quiet: QuietOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Register the project and upload the selected ignored files atomically."""
+    g = _g(ctx, json_, no_color, verbose, quiet, remote)
+    files = list(file or []) + list(more or [])
+    if more and not file:
+        out = Output(json_mode=g.json, no_color=g.no_color, quiet=g.quiet, verbose=g.verbose)
+        out.emit_error(
+            "init", ConfigError("Use: offgit init -f FILE [FILE...]", code="usage_error")
+        )
+        raise typer.Exit(2)
+    _run(g, "init", lambda out: cmd_init(_context(g), files))
+
+
+@app.command()
+def push(
+    ctx: typer.Context,
+    dry_run: DryRunOpt = False,
+    prefer_local: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--prefer-local",
+            help="Resolve this conflicted file by uploading the local copy (repeatable).",
+        ),
+    ] = None,
+    yes: YesOpt = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    verbose: VerboseOpt = False,
+    quiet: QuietOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Upload locally changed registered files (never downloads, never deletes)."""
+    g = _g(ctx, json_, no_color, verbose, quiet, remote)
+    _run(
+        g,
+        "push",
+        lambda out: cmd_push(
+            _context(g), dry_run=dry_run, prefer_local=prefer_local, yes=yes, confirm=_confirm(g)
+        ),
+    )
+
+
+@app.command()
+def pull(
+    ctx: typer.Context,
+    dry_run: DryRunOpt = False,
+    prefer_remote: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--prefer-remote",
+            help="Resolve this conflicted file by taking the server copy (repeatable).",
+        ),
+    ] = None,
+    yes: YesOpt = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    verbose: VerboseOpt = False,
+    quiet: QuietOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Download server changes and missing files (never overwrites local-only work)."""
+    g = _g(ctx, json_, no_color, verbose, quiet, remote)
+    _run(
+        g,
+        "pull",
+        lambda out: cmd_pull(
+            _context(g), dry_run=dry_run, prefer_remote=prefer_remote, yes=yes, confirm=_confirm(g)
+        ),
+    )
+
+
+@app.command()
+def sync(
+    ctx: typer.Context,
+    dry_run: DryRunOpt = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    verbose: VerboseOpt = False,
+    quiet: QuietOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Safe bidirectional sync using the same three-way planner."""
+    g = _g(ctx, json_, no_color, verbose, quiet, remote)
+    _run(g, "sync", lambda out: cmd_sync(_context(g), dry_run=dry_run))
+
+
+@app.command()
+def status(
+    ctx: typer.Context,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    verbose: VerboseOpt = False,
+    quiet: QuietOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Show per-file synchronization state (read-only)."""
+    g = _g(ctx, json_, no_color, verbose, quiet, remote)
+    _run(g, "status", lambda out: cmd_status(_context(g)))
+
+
+@app.command("list")
+def list_(
+    ctx: typer.Context,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """List registered paths with sizes and hashes."""
+    g = _g(ctx, json_, no_color, remote=remote)
+    _run(g, "list", lambda out: cmd_list(_context(g)))
+
+
+@app.command()
+def projects(ctx: typer.Context, json_: JsonOpt = False, no_color: NoColorOpt = False) -> None:
+    """List all projects known to the server (no file contents)."""
+    g = _g(ctx, json_, no_color)
+    _run(g, "projects", lambda out: cmd_projects(load_config(), TRANSPORT_OVERRIDE))
+
+
+@app.command()
+def add(
+    ctx: typer.Context,
+    files: Annotated[list[str], typer.Argument(help="Existing ignored files to register.")],
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    quiet: QuietOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Register more files (never overwrites an existing registration)."""
+    g = _g(ctx, json_, no_color, quiet=quiet, remote=remote)
+    _run(g, "add", lambda out: cmd_add(_context(g), files))
+
+
+@app.command()
+def remove(
+    ctx: typer.Context,
+    files: Annotated[list[str], typer.Argument(help="Registered files to unregister.")],
+    yes: YesOpt = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Unregister files on the server for all devices (local files and history are kept)."""
+    g = _g(ctx, json_, no_color, remote=remote)
+    _run(g, "remove", lambda out: cmd_remove(_context(g), files, yes=yes, confirm=_confirm(g)))
+
+
+@app.command()
+def diff(
+    ctx: typer.Context,
+    files: Annotated[
+        list[str] | None, typer.Argument(help="Registered files (default: all differing).")
+    ] = None,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Unified diff server -> local (read-only)."""
+    g = _g(ctx, json_, no_color, remote=remote)
+    _run(g, "diff", lambda out: cmd_diff(_context(g), list(files or [])))
+
+
+@app.command()
+def history(
+    ctx: typer.Context,
+    file: Annotated[
+        str | None, typer.Argument(help="Only revisions that changed this file.")
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum revisions to show.")] = 20,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Show recent server revisions."""
+    g = _g(ctx, json_, no_color, remote=remote)
+    _run(g, "history", lambda out: cmd_history(_context(g), file, limit))
+
+
+@app.command()
+def restore(
+    ctx: typer.Context,
+    file: Annotated[str, typer.Argument(help="Registered file.")],
+    revision: Annotated[
+        int, typer.Option("--revision", "-r", help="Historical revision to publish.")
+    ],
+    yes: YesOpt = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Publish a historical version as a NEW server revision (local files untouched)."""
+    g = _g(ctx, json_, no_color, remote=remote)
+    _run(
+        g,
+        "restore",
+        lambda out: cmd_restore(_context(g), file, revision, yes=yes, confirm=_confirm(g)),
+    )
+
+
+@app.command()
+def rebaseline(
+    ctx: typer.Context,
+    yes: YesOpt = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Re-verify bases after a server restore/epoch change (never pushes, never edits files)."""
+    g = _g(ctx, json_, no_color, remote=remote)
+    _run(g, "rebaseline", lambda out: cmd_rebaseline(_context(g), yes=yes, confirm=_confirm(g)))
+
+
+@app.command()
+def doctor(ctx: typer.Context, json_: JsonOpt = False, no_color: NoColorOpt = False) -> None:
+    """Check Git, SSH, configuration, server protocol, identity and backup health."""
+    g = _g(ctx, json_, no_color)
+
+    def run(out: Output) -> Report:
+        try:
+            cfg = load_config()
+        except ConfigError as exc:
+            rep = Report(command="doctor", exit_code=exc.exit_code, error=exc)
+            return rep
+        return cmd_doctor(cfg, transport=TRANSPORT_OVERRIDE)
+
+    _run(g, "doctor", run)
+
+
+def main() -> None:
+    app(prog_name="offgit")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

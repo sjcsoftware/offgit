@@ -1,0 +1,55 @@
+# Design decisions and deviations from the original specification
+
+Priority order used for every choice: data integrity > safety > simplicity > developer
+experience > performance.
+
+## Deviations
+
+1. **Pending mutations are settled, not resent.** The spec allowed "retry identical request ID
+   and payload if safe, or query authoritative state". offgit stores only a minimal pending
+   record (request id, operation, epoch, expected revision, the bases to apply), never the
+   payload. Recovery uses a dedicated `settle_request` operation. In one `BEGIN IMMEDIATE`
+   transaction it returns the committed response, or writes an *abandoned* marker under that
+   request id, so a delayed original can never commit afterwards. This removes any chance of
+   resubmitting stale bytes, avoids storing document copies in the pending record, and makes
+   recovery a read-mostly operation.
+2. **Glob metacharacters are rejected in paths** (`* ? [ ]`). Testing showed `git check-ignore`
+   applies pathspec glob semantics in some situations (a tracked file matching a literal `*`
+   name), and it refuses `GIT_LITERAL_PATHSPECS`. Rejecting these rare names is more predictable
+   than approximating Git. Leading `:` (pathspec magic) is neutralized with a `./` prefix and
+   tested.
+3. **`--user` is optional** in `offgit configure`. That lets `--host` be an `~/.ssh/config` alias
+   that already sets `User`. The spec listed `--user USER` in the signature, and it is still
+   supported and documented.
+4. **Restore clears idempotency records.** A restored database gets a new epoch, and its request
+   history belongs to the old timeline. Clearing it guarantees that no old request id can be
+   "replayed" against restored state.
+5. **Backup stage lifetime.** The stage directory (`/var/lib/offgit/backup-stage`) is created,
+   uploaded, and then removed in every run, including failures. The path stays stable for restic
+   parent-snapshot detection, and no stale stage is ever left behind for a later run to mistake
+   for fresh data.
+6. **Unregistered-but-modified files don't block other work.** Removing a path on one device while
+   another device has unpushed edits to it shows as `unregistered_modified` (red) on every
+   push/pull/status, until the user re-registers it (`offgit add`) or acknowledges the removal
+   (`offgit remove FILE` on that device). It is not a whole-operation conflict, because nothing
+   offgit could do to that file would be destructive. The local bytes are always kept.
+7. **Retention unit combines forget/prune/check.** One opt-in daily timer runs `forget`, and on
+   Sundays also `--prune` and `check`. Neither timer is enabled by the installer.
+8. **Server limits** are configurable only downwards from hard ceilings (16 MiB per file, 40 MiB
+   per project, 1024 paths), so that base64 of a full project always fits the fixed 64 MiB
+   message cap.
+
+## Notable choices within the spec
+
+- **Hatchling** build backend, `src/` layout, `uv` for development; runtime dependencies are only
+  Typer and Rich.
+- **`init -f A B C`** is implemented by treating extra positional arguments after `-f` as more
+  files. Repeated `-f` also works. Tested through the real CLI.
+- **Every mutating command settles pending requests and recovers journals first.** Read-only
+  commands (`status`, `diff`, `list`, `history`, dry runs) only report them and never write.
+- **Full manifest per revision** (simple at ≤ 256 paths) rather than deltas. Tombstones keep the
+  last blob hash, so history and restores never lose content.
+- **Server epoch check before anything else** on mutating client commands. A restored server can
+  never be written to by a client whose bases describe the old timeline.
+- **No `--force`.** Conflict resolution is per named path and per direction only.
+- **Branches share a registry** (keyed by remote identity), as specified.

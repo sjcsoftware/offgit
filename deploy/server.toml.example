@@ -1,0 +1,24 @@
+# /etc/offgit/server.toml  (owner root:offgit, mode 0640)
+# Every path here is chosen by the administrator; clients can never supply paths.
+
+data_dir = "/var/lib/offgit"     # must be a local filesystem (not NFS)
+busy_timeout_ms = 5000
+lock_timeout_seconds = 15
+
+[limits]                          # defaults shown; hard ceilings apply (16 MiB / 40 MiB / 1024)
+max_file_bytes = 8388608
+max_project_bytes = 33554432
+max_paths = 256
+
+[backup]
+restic_bin = "/usr/bin/restic"
+repository = "rclone:gdrive:offgit/restic"
+password_file = "/var/lib/offgit/secrets/restic-password"
+rclone_config = "/var/lib/offgit/.config/rclone/rclone.conf"
+host_tag = "offgit"
+tag = "offgit"
+timeout_seconds = 3600
+keep_hourly = 24
+keep_daily = 14
+keep_weekly = 8
+keep_monthly = 6

@@ -1,0 +1,24 @@
+[Unit]
+Description=offgit cloud retention (restic forget; optional, opt-in)
+Documentation=https://github.com/sjcsoftware/offgit/blob/main/docs/backup-and-recovery.md#retention
+Wants=network-online.target
+After=network-online.target offgit-backup.service
+
+[Service]
+Type=oneshot
+User=offgit
+Group=offgit
+UMask=0077
+Environment=HOME=/var/lib/offgit
+Environment=OFFGIT_SERVER_CONFIG=/etc/offgit/server.toml
+# Forget daily per policy; prune (slow, rewrites packs) only on Sundays; then check.
+ExecStart=/opt/offgit/venv/bin/offgit-server backup-forget
+ExecStart=/bin/sh -c 'if [ "$$(date +%%u)" = 7 ]; then exec /opt/offgit/venv/bin/offgit-server backup-forget --prune; fi'
+ExecStart=/bin/sh -c 'if [ "$$(date +%%u)" = 7 ]; then exec /opt/offgit/venv/bin/offgit-server backup-check; fi'
+TimeoutStartSec=4h
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/offgit

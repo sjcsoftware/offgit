@@ -1,0 +1,31 @@
+[Unit]
+Description=offgit encrypted off-site backup (restic snapshot of the authoritative store)
+Documentation=https://github.com/sjcsoftware/offgit/blob/main/docs/backup-and-recovery.md
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/offgit/store.sqlite3
+
+[Service]
+Type=oneshot
+User=offgit
+Group=offgit
+UMask=0077
+Environment=HOME=/var/lib/offgit
+Environment=OFFGIT_SERVER_CONFIG=/etc/offgit/server.toml
+ExecStart=/opt/offgit/venv/bin/offgit-server backup
+TimeoutStartSec=2h
+Nice=10
+IOSchedulingClass=idle
+# Sandboxing (verified with restic + rclone Google Drive; relax only if your setup needs it)
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/offgit
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

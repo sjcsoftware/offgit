@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily offgit cloud retention (opt-in; review 'backup-forget --dry-run' first)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
