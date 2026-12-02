@@ -31,7 +31,9 @@ class RestoreError(Exception):
     pass
 
 
-def locate_stage(directory: Path, max_depth: int = 8) -> Path:
+def locate_stage(directory: Path, max_depth: int = 64) -> Path:
+    # restic restores the full absolute source path (e.g. var/lib/offgit/backup-stage, or much
+    # deeper for custom data_dir / macOS temp dirs), so the bound must be generous.
     """Find the directory holding manifest.json + store.sqlite3 (restic keeps full paths)."""
     directory = directory.resolve()
     if (directory / STAGE_MANIFEST).is_file() and (directory / STAGE_DB).is_file():

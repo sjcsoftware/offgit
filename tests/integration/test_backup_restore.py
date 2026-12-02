@@ -330,3 +330,25 @@ def test_real_restic_local_roundtrip(project, server, tmp_path) -> None:  # type
     assert proc.returncode == 0, proc.stderr
     out = restore_store(s, target)
     assert out["projects"] == 1
+
+
+def test_locate_stage_deep_restic_hierarchy(project, server, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    from offgit.server.restore import locate_stage
+
+    deep = (
+        tmp_path
+        / "target"
+        / "private"
+        / "var"
+        / "folders"
+        / "q2"
+        / "abc"
+        / "T"
+        / "pytest-of-x"
+        / "p-0"
+        / "t0"
+        / "srv"
+        / "backup-stage"
+    )
+    create_snapshot(server.settings, deep)
+    assert locate_stage(tmp_path / "target") == deep.resolve()
