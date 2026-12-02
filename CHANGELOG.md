@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.4 — unreleased
+## 0.1.4 — 2026-12-02
 
 - `offgitd` is no longer installed on client machines. The PyPI package only provides `offgit`,
   and the server installer creates `/opt/offgit/venv/bin/offgitd` (linked from
