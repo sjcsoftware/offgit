@@ -6,8 +6,8 @@ import sqlite3
 from datetime import UTC, datetime
 
 from offgit.server.locks import LockBusy, flock
-from offgit.server.migrations import LATEST, MIGRATIONS
-from offgit.server.schema import connect
+from offgit.server.migrations import LATEST
+from offgit.server.schema import connect, run_migrations
 from offgit.server.settings import ServerSettings
 
 
@@ -39,19 +39,9 @@ def migrate_store(settings: ServerSettings) -> str:
                     conn.backup(out)
                 finally:
                     out.close()
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    for v in range(version + 1, LATEST + 1):
-                        for stmt in [s for s in MIGRATIONS[v].split(";") if s.strip()]:
-                            conn.execute(stmt)
-                    conn.execute(
-                        "UPDATE server_meta SET value=? WHERE key='schema_version'", (str(LATEST),)
-                    )
-                    conn.execute(f"PRAGMA user_version = {LATEST}")
-                    conn.execute("COMMIT")
-                except BaseException:
-                    conn.execute("ROLLBACK")
-                    raise
+                run_migrations(conn, version, settings.blobs_dir)
+                if version < 2:
+                    conn.execute("VACUUM")  # blob bytes moved out of the database
             finally:
                 conn.close()
     except LockBusy as exc:

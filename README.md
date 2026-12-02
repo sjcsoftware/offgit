@@ -130,7 +130,10 @@ Clients never talk to the cloud. [Backup & restore →](docs/backup-and-recovery
 > [!WARNING]
 > **Limitations**
 > - One owner, several devices. Every authorized key can access every project.
-> - Small files: 8 MiB per file, 32 MiB and 256 paths per project by default.
+> - Up to 10,000 files per project. File and project size are only limited by the server's
+>   free disk space. offgit asks before a file goes over 1 GiB, a project over 5 GiB, or 512
+>   files, and keeps only the current plus 1 previous version of files over 1 GiB
+>   (`offgit retention`).
 > - All branches and worktrees of a remote share one set of files.
 > - Repository renames aren't followed automatically.
 >

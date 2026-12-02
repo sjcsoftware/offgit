@@ -5,6 +5,8 @@ Lock order (always acquired in this order, released in reverse) prevents deadloc
 1. ``backup.lock``      exclusive: one backup/prune/restore maintenance job at a time
 2. ``maintenance.lock`` shared by RPC processes and backup snapshot creation;
                          exclusive only for ``restore`` and ``migrate``
+3. ``blobs.lock``       shared by mutations, uploads, downloads and backup staging;
+                         exclusive only while blob files are deleted (pruning, ``gc``)
 
 RPC writes additionally serialize inside SQLite (``BEGIN IMMEDIATE`` + CAS).
 """

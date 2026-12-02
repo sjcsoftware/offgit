@@ -5,10 +5,12 @@ data_dir = "/var/lib/offgit"     # must be a local filesystem (not NFS)
 busy_timeout_ms = 5000
 lock_timeout_seconds = 15
 
-[limits]                          # defaults shown; hard ceilings apply (16 MiB / 40 MiB / 1024)
-max_file_bytes = 8388608
-max_project_bytes = 33554432
-max_paths = 256
+# free_space_reserve_bytes = 1073741824  # kept free on the disk (default: min(1 GiB, 5 %))
+
+[limits]                          # optional lower caps; by default only free disk space limits
+# max_file_bytes = 8388608        # size and paths are capped at 10000 per project
+# max_project_bytes = 34359738368
+# max_paths = 10000
 
 [backup]
 restic_bin = "/usr/bin/restic"

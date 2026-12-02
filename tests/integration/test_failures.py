@@ -179,10 +179,9 @@ def test_fetch_pins_revision_and_reads_consistently(initialized) -> None:  # typ
 
 def test_corrupted_blob_detected(initialized) -> None:  # type: ignore[no-untyped-def]
     server = initialized
-    conn = sqlite3.connect(server.settings.store_path)
-    conn.execute("UPDATE blobs SET data=X'7a' WHERE sha256=?", (sha256_hex(b"a"),))
-    conn.commit()
-    conn.close()
+    from offgit.server.blobs import BlobStore
+
+    BlobStore(server.settings).path(sha256_hex(b"a")).write_bytes(b"z")
     res = rpc(server, "fetch", project=PROJECT, expected_revision=None, paths=["A.md"])
     assert res["error"]["code"] == "integrity_error"
 

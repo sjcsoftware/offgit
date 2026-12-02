@@ -1,5 +1,5 @@
 """Client operations: init, push, pull, sync, status, add, remove, diff, history,
-restore, rebaseline, list, projects, doctor.
+restore, rebaseline, list, projects, retention, doctor.
 
 Each operation returns a :class:`~offgit.output.Report`.  Errors that abort an
 operation before anything happened are raised as :class:`OffgitError`.
@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from offgit import gitrepo
+from offgit import gitrepo, sizes
 from offgit.config import Config
 from offgit.errors import (
     EXIT_CONFLICT,
@@ -40,6 +40,7 @@ from offgit.output import Report
 from offgit.paths import (
     Root,
     check_collisions,
+    hash_path,
     make_temp_name,
     normalize_user_path,
     validate_rel_path,
@@ -142,6 +143,8 @@ class RemoteView:
     server_epoch: str
     limits: dict[str, int]
     backup: dict[str, Any]
+    storage: dict[str, Any]
+    retention: dict[str, Any]
 
     @property
     def registered(self) -> dict[str, Remote]:
@@ -173,6 +176,8 @@ def fetch_view(ctx: Context) -> RemoteView:
         server_epoch=server.get("epoch", ""),
         limits=limits,
         backup=backup if isinstance(backup := res.get("backup"), dict) else {},
+        storage=storage if isinstance(storage := res.get("storage"), dict) else {},
+        retention=retention if isinstance(retention := res.get("retention"), dict) else {},
     )
 
 
@@ -208,7 +213,7 @@ def check_epoch(ctx: Context, state: State | None, view: RemoteView) -> None:
 
 
 def observe(
-    ctx: Context, paths: Iterable[str], *, max_bytes: int, git_checks: bool = True
+    ctx: Context, paths: Iterable[str], *, max_bytes: int | None = None, git_checks: bool = True
 ) -> dict[str, Observation]:
     plist = sorted(set(paths))
     ignored = gitrepo.ignored_paths(ctx.worktree.root, plist) if git_checks else set(plist)
@@ -244,7 +249,7 @@ def compute_statuses(
     ctx: Context, state: State | None, view: RemoteView
 ) -> tuple[list[FileStatus], dict[str, Observation]]:
     paths = set(view.registered) | set(state.files if state else {})
-    obs = observe(ctx, paths, max_bytes=view.limits["max_file_bytes"])
+    obs = observe(ctx, paths)
     statuses = []
     for p in sorted(paths):
         base = state.files.get(p) if state else None
@@ -407,7 +412,7 @@ def _recover_one(
             if e.get("temp_name"):
                 root.remove_temp(path, e["temp_name"])
             try:
-                lf = root.inspect(path, max_bytes=HARD_LIMITS["max_file_bytes"])
+                lf = root.inspect(path)
             except (UnsafeLocalFile, LocalChangedError):
                 unresolved.append(path)
                 continue
@@ -436,7 +441,13 @@ def _recover_one(
     return state
 
 
-def fetch_contents(ctx: Context, view: RemoteView, statuses: list[FileStatus]) -> dict[str, bytes]:
+Content = bytes | Path
+
+
+def fetch_contents(
+    ctx: Context, view: RemoteView, statuses: list[FileStatus]
+) -> dict[str, Content]:
+    """Verified server content per path: bytes, or a staged file for streamed blobs."""
     if not statuses:
         return {}
     res = ctx.rpc.call(
@@ -447,26 +458,163 @@ def fetch_contents(ctx: Context, view: RemoteView, statuses: list[FileStatus]) -
     )
     if res.get("revision") != view.revision:
         raise TransportError("server returned a different revision than pinned", maybe_sent=False)
-    out: dict[str, bytes] = {}
+    out: dict[str, Content] = {}
+    streamed: dict[str, str] = {}
+    sizes_by_sha: dict[str, int] = {}
     want = {s.path: s for s in statuses}
+    seen: set[str] = set()
     for item in res.get("contents", []):
         path = item.get("path")
-        if path not in want or path in out:
+        if path not in want or path in seen:
             raise TransportError("server returned unexpected content", maybe_sent=False)
-        data = decode_b64(item.get("data_b64", ""), max_bytes=view.limits["max_file_bytes"])
+        seen.add(path)
         expected = want[path].remote
+        size = item.get("size")
         if (
-            len(data) != item.get("size")
-            or sha256_hex(data) != expected
-            or item.get("sha256") != expected
+            item.get("sha256") != expected
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or size < 0
         ):
             raise OffgitError(
                 f"{path}: downloaded content failed verification; nothing was written",
                 code="integrity_error",
             )
+        if "data_b64" not in item:
+            streamed[path] = expected or ""
+            sizes_by_sha[expected or ""] = size
+            continue
+        data = decode_b64(item["data_b64"], max_bytes=sizes.INLINE_BUDGET_BYTES * 2)
+        if len(data) != size or sha256_hex(data) != expected:
+            raise OffgitError(
+                f"{path}: downloaded content failed verification; nothing was written",
+                code="integrity_error",
+            )
         out[path] = data
-    if set(out) != set(want):
+    if seen != set(want):
         raise TransportError("server omitted requested content", maybe_sent=False)
+    if streamed:
+        staged = download_blobs(ctx, sizes_by_sha)
+        for path, sha in streamed.items():
+            out[path] = staged[sha]
+    return out
+
+
+_STAGING_MAX_AGE = 7 * 86400
+
+
+def _clean_staging(staging: Path) -> None:
+    now = time.time()
+    for f in staging.iterdir():
+        try:
+            if now - f.lstat().st_mtime > _STAGING_MAX_AGE:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def discard_staged(contents: dict[str, Content]) -> None:
+    for c in contents.values():
+        if isinstance(c, Path):
+            c.unlink(missing_ok=True)
+
+
+def download_blobs(ctx: Context, wanted: dict[str, int]) -> dict[str, Path]:
+    """Stream blobs into the Git-private staging folder; resumable and verified.
+
+    Returns ``{sha256: staged file}``.
+    """
+    staging = ctx.local.staging_dir
+    staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _clean_staging(staging)
+    out: dict[str, Path] = {}
+    todo: dict[str, int] = {}
+    for sha, size in wanted.items():
+        final = staging / sha
+        if final.is_file() and hash_path(final) == (sha, size):
+            out[sha] = final
+            continue
+        final.unlink(missing_ok=True)
+        part = staging / f"{sha}.part"
+        offset = part.stat().st_size if part.is_file() else 0
+        if offset > size:
+            part.unlink()
+            offset = 0
+        todo[sha] = offset
+    needed = sum(wanted[s] - off for s, off in todo.items())
+    free = shutil.disk_usage(staging).free
+    if needed > free:
+        raise UsageError(
+            f"Not enough local disk space: the download needs {sizes.human_bytes(needed)}, "
+            f"{sizes.human_bytes(free)} is free; nothing was written",
+            code="insufficient_space",
+        )
+    last: OffgitError | None = None
+    for _attempt in range(3):
+        if not todo:
+            return out
+        try:
+            for batch in _batches(list(todo), wanted):
+                handles: dict[str, Any] = {}
+
+                def sink(sha: str, chunk: bytes, handles: dict[str, Any] = handles) -> None:
+                    fh = handles.get(sha)
+                    if fh is None:
+                        fd = os.open(
+                            staging / f"{sha}.part",
+                            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                            0o600,
+                        )
+                        fh = handles[sha] = os.fdopen(fd, "ab")
+                    fh.write(chunk)
+
+                try:
+                    ctx.rpc.download(
+                        _project(ctx), [{"sha256": s, "offset": todo[s]} for s in batch], sink
+                    )
+                finally:
+                    for fh in handles.values():
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                        fh.close()
+                for sha in batch:
+                    part = staging / f"{sha}.part"
+                    if not part.exists():  # zero-length blob: nothing was streamed
+                        part.touch(mode=0o600)
+                    if hash_path(part) != (sha, wanted[sha]):
+                        part.unlink()
+                        raise OffgitError(
+                            "downloaded content failed verification; nothing was written",
+                            code="integrity_error",
+                        )
+                    os.replace(part, staging / sha)
+                    out[sha] = staging / sha
+                    del todo[sha]
+        except TransportError as exc:
+            last = exc
+            for sha in todo:
+                part = staging / f"{sha}.part"
+                todo[sha] = part.stat().st_size if part.is_file() else 0
+    if todo:
+        assert last is not None
+        raise last
+    return out
+
+
+def _batches(shas: list[str], size_of: dict[str, int]) -> list[list[str]]:
+    """Group transfers: at most 500 blobs or ~4 GiB per stream (a bigger blob goes alone)."""
+    out: list[list[str]] = []
+    cur: list[str] = []
+    total = 0
+    for sha in shas:
+        n = size_of[sha]
+        if cur and (len(cur) >= 500 or total + n > 4 * sizes.GIB):
+            out.append(cur)
+            cur, total = [], 0
+        cur.append(sha)
+        total += n
+    if cur:
+        out.append(cur)
     return out
 
 
@@ -474,7 +622,7 @@ def apply_downloads(
     ctx: Context,
     state: State,
     downloads: list[FileStatus],
-    contents: dict[str, bytes],
+    contents: dict[str, Content],
     revision: int,
     *,
     keep_paths: set[str],
@@ -485,7 +633,7 @@ def apply_downloads(
         return []
     paths = [s.path for s in downloads]
     # Fresh safety re-check immediately before writing.
-    recheck = observe(ctx, paths, max_bytes=HARD_LIMITS["max_file_bytes"])
+    recheck = observe(ctx, paths)
     for s in downloads:
         ob = recheck[s.path]
         if ob.unsafe:
@@ -501,11 +649,16 @@ def apply_downloads(
     for s in downloads:
         ob = recheck[s.path]
         backup = None
-        if ob.exists and ob.data is not None:
+        if ob.exists:
             backup = f"files/{len(entries):04d}"
             bpath = op_dir / backup
             bpath.parent.mkdir(mode=0o700, exist_ok=True)
-            atomic_write_private_bytes(bpath, ob.data)
+            if ob.data is not None:
+                atomic_write_private_bytes(bpath, ob.data)
+            else:
+                assert ob.sha256 is not None
+                with Root(ctx.worktree.root) as root:
+                    root.link_or_copy_out(s.path, bpath, ob.sha256)
         entries.append(
             {
                 "path": s.path,
@@ -530,17 +683,27 @@ def apply_downloads(
     }
     ctx.local.write_journal(op_dir, journal)  # durable before any write
     applied: list[str] = []
+    uses: dict[Path, int] = {}
+    for e in entries:
+        c = contents[e["path"]]
+        if isinstance(c, Path):
+            uses[c] = uses.get(c, 0) + 1
     try:
         with Root(ctx.worktree.root) as root:
             for e in entries:
                 e["temp_name"] = make_temp_name(e["path"].split("/")[-1])
                 ctx.local.write_journal(op_dir, journal)
+                content = contents[e["path"]]
+                last_use = False
+                if isinstance(content, Path):
+                    uses[content] -= 1
+                    last_use = uses[content] == 0
                 root.atomic_write(
                     e["path"],
-                    contents[e["path"]],
+                    content,
                     expected_sha256=e["prewrite_sha256"],
-                    max_bytes=HARD_LIMITS["max_file_bytes"],
                     temp_name=e["temp_name"],
+                    move=last_use,
                 )
                 e["applied"] = True
                 ctx.local.write_journal(op_dir, journal)
@@ -778,7 +941,14 @@ def _expand_dirs(ctx: Context, dirs: list[str], report: Report) -> list[str]:
     return found
 
 
-def cmd_init(ctx: Context, files: list[str], dirs: list[str] | None = None) -> Report:
+def cmd_init(
+    ctx: Context,
+    files: list[str],
+    dirs: list[str] | None = None,
+    *,
+    yes: bool = False,
+    confirm: Confirm | None = None,
+) -> Report:
     report = ctx.report("init")
     if not files and not dirs:
         raise UsageError(
@@ -827,18 +997,27 @@ def cmd_init(ctx: Context, files: list[str], dirs: list[str] | None = None) -> R
                 f"Selected {len(paths)} files; the server allows at most {view.limits['max_paths']} per project",
                 code="limit_exceeded",
             )
-        obs = observe(ctx, paths, max_bytes=view.limits["max_file_bytes"])
+        obs = observe(ctx, paths)
         _require_local_files(obs, paths)
         total = sum(obs[p].size or 0 for p in paths)
         if total > view.limits["max_project_bytes"]:
             raise UsageError(
                 "Selected files exceed the server's project limits", code="limit_exceeded"
             )
+        upload = plan_upload(ctx, (obs[p] for p in paths))
+        _confirm_large(
+            view,
+            [(p, obs[p].size or 0, None) for p in paths],
+            new_paths=len(paths),
+            yes=yes,
+            confirm=confirm,
+        )
+        run_upload(ctx, upload)
         req = ctx.rpc.build(
             "init",
             project=_project(ctx),
             expected_server_epoch=view.server_epoch,
-            files=[_content(obs[p]) for p in paths],
+            files=[_content(obs[p], upload.inline) for p in paths],
         )
         record = _pending_record(
             ctx, req, view.server_epoch, view.server_id, {p: obs[p].sha256 or "" for p in paths}, []
@@ -865,18 +1044,206 @@ def _require_local_files(obs: dict[str, Observation], paths: list[str]) -> None:
 
 
 def _content(
-    ob: Observation, expected: str | None = None, with_expected: bool = False
+    ob: Observation,
+    inline: set[str],
+    expected: str | None = None,
+    with_expected: bool = False,
 ) -> dict[str, Any]:
-    assert ob.data is not None and ob.sha256 is not None
-    item: dict[str, Any] = {
-        "path": ob.path,
-        "sha256": ob.sha256,
-        "size": len(ob.data),
-        "data_b64": encode_b64(ob.data),
-    }
+    """A content item; bytes are inlined only for blobs in ``inline`` (others are uploaded)."""
+    assert ob.sha256 is not None and ob.size is not None
+    item: dict[str, Any] = {"path": ob.path, "sha256": ob.sha256, "size": ob.size}
+    if ob.sha256 in inline:
+        assert ob.data is not None
+        item["data_b64"] = encode_b64(ob.data)
     if with_expected:
         item["expected_sha256"] = expected
     return item
+
+
+# ---------------------------------------------------------------------------
+# uploads
+
+
+@dataclass
+class UploadPlan:
+    """Which new contents the server lacks and how each one travels."""
+
+    obs: dict[str, Observation]  # by sha256
+    missing: dict[str, int]  # sha256 -> bytes the server already holds (resume offset)
+    inline: set[str]
+    stream: list[str]
+
+    @property
+    def needed(self) -> int:
+        return sum((self.obs[s].size or 0) - off for s, off in self.missing.items())
+
+
+def _blob_status(ctx: Context, shas: list[str]) -> tuple[dict[str, int | None], dict[str, Any]]:
+    """``{sha: None if stored else resume offset}`` and the server's storage report."""
+    out: dict[str, int | None] = {}
+    storage: dict[str, Any] = {}
+    for i in range(0, len(shas), 5000):
+        chunk = shas[i : i + 5000]
+        res = ctx.rpc.call("blob_status", blobs=chunk)
+        items = res.get("blobs")
+        if (
+            not isinstance(items, list)
+            or [b.get("sha256") if isinstance(b, dict) else None for b in items] != chunk
+        ):
+            raise TransportError("invalid blob_status response", maybe_sent=False)
+        for b in items:
+            off = b.get("offset")
+            present = b.get("present") is True
+            if not present and (not isinstance(off, int) or isinstance(off, bool) or off < 0):
+                raise TransportError("invalid blob_status response", maybe_sent=False)
+            out[b["sha256"]] = None if present else off
+        if isinstance(res.get("storage"), dict):
+            storage = res["storage"]
+    return out, storage
+
+
+def plan_upload(ctx: Context, items: Iterable[Observation]) -> UploadPlan:
+    """Ask the server which contents it lacks; refuse early if they cannot fit."""
+    by_sha: dict[str, Observation] = {}
+    for ob in items:
+        assert ob.sha256 is not None and ob.size is not None
+        by_sha.setdefault(ob.sha256, ob)
+    if not by_sha:
+        return UploadPlan({}, {}, set(), [])
+    status, storage = _blob_status(ctx, sorted(by_sha))
+    missing = {}
+    for sha, off in status.items():
+        if off is not None:
+            missing[sha] = off if off <= (by_sha[sha].size or 0) else 0
+    plan = UploadPlan(by_sha, missing, set(), [])
+    available = storage.get("available_bytes")
+    if isinstance(available, int) and plan.needed > available:
+        reserve = storage.get("reserve_bytes")
+        raise UsageError(
+            f"Not enough space on the server: this needs {sizes.human_bytes(plan.needed)} but "
+            f"the server has {sizes.human_bytes(available)} available"
+            + (f" ({sizes.human_bytes(reserve)} is kept free)" if isinstance(reserve, int) else "")
+            + "; nothing was uploaded",
+            code="insufficient_space",
+            hint="Free space on the server (offgitd info shows usage) or register fewer files",
+            details={"needed_bytes": plan.needed, **storage},
+        )
+    budget = sizes.INLINE_BUDGET_BYTES
+    for sha in sorted(missing, key=lambda x: (by_sha[x].size or 0, x)):
+        ob = by_sha[sha]
+        size = ob.size or 0
+        if ob.data is not None and missing[sha] == 0 and size <= budget:
+            plan.inline.add(sha)
+            budget -= size
+        else:
+            plan.stream.append(sha)
+    return plan
+
+
+def _file_chunks(root: Root, ob: Observation, offset: int) -> Iterable[bytes]:
+    assert ob.size is not None
+    with root.open_regular(ob.path) as fd:
+        os.lseek(fd, offset, os.SEEK_SET)
+        left = ob.size - offset
+        while left:
+            chunk = os.read(fd, min(sizes.CHUNK_BYTES, left))
+            if not chunk:
+                raise LocalChangedError(
+                    f"{ob.path} shrank while it was being uploaded; nothing was committed",
+                    hint="Re-run the command",
+                )
+            left -= len(chunk)
+            yield chunk
+
+
+def run_upload(ctx: Context, plan: UploadPlan) -> None:
+    """Stream the large/non-inlined contents of ``plan``; resumes after interruptions."""
+    todo = {sha: plan.missing[sha] for sha in plan.stream}
+    if not todo:
+        return
+    size_of = {sha: plan.obs[sha].size or 0 for sha in todo}
+    retried_integrity: set[str] = set()
+    last: OffgitError | None = None
+    for _attempt in range(4):
+        try:
+            with Root(ctx.worktree.root) as root:
+
+                def source(b: dict[str, Any], root: Root = root) -> Iterable[bytes]:
+                    return _file_chunks(root, plan.obs[b["sha256"]], b["offset"])
+
+                for batch in _batches(list(todo), size_of):
+                    ctx.rpc.upload(
+                        [{"sha256": x, "size": size_of[x], "offset": todo[x]} for x in batch],
+                        source,
+                    )
+                    for x in batch:
+                        del todo[x]
+            return
+        except RemoteError as exc:
+            bad = exc.details.get("sha256")
+            if exc.code == "integrity_error":
+                if not isinstance(bad, str) or bad not in plan.obs or bad in retried_integrity:
+                    path = (
+                        plan.obs[bad].path if isinstance(bad, str) and bad in plan.obs else "a file"
+                    )
+                    raise LocalChangedError(
+                        f"{path} changed while it was being uploaded; nothing was committed",
+                        hint="Re-run the command",
+                    ) from exc
+                retried_integrity.add(bad)
+            elif exc.code == "server_busy":
+                time.sleep(2)
+            elif exc.code not in ("upload_incomplete", "upload_offset_mismatch"):
+                raise
+            last = exc
+        except TransportError as exc:
+            last = exc
+        status, _storage = _blob_status(ctx, list(todo))
+        todo = {sha: off for sha, off in status.items() if off is not None}
+        if not todo:
+            return
+    assert last is not None
+    raise last
+
+
+def _confirm_large(
+    view: RemoteView,
+    changes: list[tuple[str, int, int | None]],
+    *,
+    new_paths: int,
+    yes: bool,
+    confirm: Confirm | None,
+) -> None:
+    """Ask before a file, the project, or its file count crosses the "large" thresholds.
+
+    ``changes`` holds ``(path, new size, previous registered size or None)``.
+    """
+    reasons = []
+    large = sizes.LARGE_FILE_BYTES
+    for path, new, old in changes:
+        if new > large and (old is None or old <= large):
+            reasons.append(f"{path} is {sizes.human_bytes(new)}")
+    before = sum(e.size for e in view.registered.values())
+    after = before + sum(new - (old or 0) for _p, new, old in changes)
+    if before <= sizes.WARN_PROJECT_BYTES < after:
+        reasons.append(
+            f"the project grows to {sizes.human_bytes(after)} "
+            f"(over {sizes.human_bytes(sizes.WARN_PROJECT_BYTES)})"
+        )
+    count = len(view.registered)
+    if count <= sizes.WARN_PATHS < count + new_paths:
+        reasons.append(f"the project grows to {count + new_paths} files (over {sizes.WARN_PATHS})")
+    if not reasons:
+        return
+    keep = view.retention.get("keep_versions", 1)
+    _require_confirm(
+        confirm,
+        yes,
+        "This will take up a lot of space on the server: "
+        + "; ".join(reasons)
+        + f". Files over {sizes.human_bytes(large)} keep {keep} previous version(s) "
+        "('offgit retention'). Continue?",
+    )
 
 
 def cmd_push(
@@ -916,12 +1283,20 @@ def cmd_push(
             if not plan.uploads:
                 ctx.local.save(state)
                 return _finish(_describe_plan(report, plan, view, "push"), ctx)
+            upload = plan_upload(ctx, (obs[s.path] for s in plan.uploads))
+            _confirm_large(
+                view, _upload_changes(view, obs, plan), new_paths=0, yes=yes, confirm=confirm
+            )
+            run_upload(ctx, upload)
             req = ctx.rpc.build(
                 "push",
                 project=_project(ctx),
                 expected_server_epoch=view.server_epoch,
                 expected_revision=view.revision,
-                changes=[_content(obs[s.path], s.remote, with_expected=True) for s in plan.uploads],
+                changes=[
+                    _content(obs[s.path], upload.inline, s.remote, with_expected=True)
+                    for s in plan.uploads
+                ],
             )
             record = _pending_record(
                 ctx,
@@ -965,8 +1340,20 @@ def cmd_pull(
     )
 
 
-def cmd_sync(ctx: Context, *, dry_run: bool = False) -> Report:
-    return _pull_or_sync(ctx, "sync", dry_run=dry_run)
+def cmd_sync(
+    ctx: Context, *, dry_run: bool = False, yes: bool = False, confirm: Confirm | None = None
+) -> Report:
+    return _pull_or_sync(ctx, "sync", dry_run=dry_run, yes=yes, confirm=confirm)
+
+
+def _upload_changes(
+    view: RemoteView, obs: dict[str, Observation], plan: Plan
+) -> list[tuple[str, int, int | None]]:
+    out = []
+    for s in plan.uploads:
+        cur = view.registered.get(s.path)
+        out.append((s.path, obs[s.path].size or 0, cur.size if cur else None))
+    return out
 
 
 def _pull_or_sync(
@@ -1014,13 +1401,19 @@ def _pull_or_sync(
             _handle_unregistered(state, plan, report)
             result = None
             if plan.uploads:
+                upload = plan_upload(ctx, (obs[s.path] for s in plan.uploads))
+                _confirm_large(
+                    view, _upload_changes(view, obs, plan), new_paths=0, yes=yes, confirm=confirm
+                )
+                run_upload(ctx, upload)
                 req = ctx.rpc.build(
                     "push",
                     project=_project(ctx),
                     expected_server_epoch=view.server_epoch,
                     expected_revision=view.revision,
                     changes=[
-                        _content(obs[s.path], s.remote, with_expected=True) for s in plan.uploads
+                        _content(obs[s.path], upload.inline, s.remote, with_expected=True)
+                        for s in plan.uploads
                     ],
                 )
                 record = _pending_record(
@@ -1046,6 +1439,7 @@ def _pull_or_sync(
                     keep_paths=forced,
                     operation=direction,
                 )
+                discard_staged(contents)
             except (PartialError, LocalChangedError, UnsafeLocalFile) as exc:
                 if result is not None:
                     raise PartialError(
@@ -1228,6 +1622,11 @@ def cmd_status(ctx: Context) -> Report:
                 else "no success yet"
             )
             + (f", last attempt {backup.get('last_result')}" if backup.get("last_result") else "")
+            + (
+                f", {skipped} large file(s) not in the cloud backup (retried each run)"
+                if isinstance(skipped := backup.get("skipped_large_files"), int) and skipped
+                else ""
+            )
         )
     summary = ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in sorted(counts.items()))
     report.summary = f"revision {view.revision} · " + (summary or "no registered files")
@@ -1254,7 +1653,9 @@ def cmd_list(ctx: Context) -> Report:
     return _finish(report, ctx)
 
 
-def cmd_add(ctx: Context, files: list[str]) -> Report:
+def cmd_add(
+    ctx: Context, files: list[str], *, yes: bool = False, confirm: Confirm | None = None
+) -> Report:
     report = ctx.report("add")
     if not files:
         raise UsageError("add needs at least one file", code="no_files")
@@ -1271,15 +1672,30 @@ def cmd_add(ctx: Context, files: list[str]) -> Report:
                     hint="Use 'offgit push' to upload changes",
                 )
             check_collisions(list(view.registered) + paths)
-            obs = observe(ctx, paths, max_bytes=view.limits["max_file_bytes"])
+            if len(view.registered) + len(paths) > view.limits["max_paths"]:
+                raise UsageError(
+                    f"The project would have {len(view.registered) + len(paths)} files; the "
+                    f"server allows at most {view.limits['max_paths']}",
+                    code="limit_exceeded",
+                )
+            obs = observe(ctx, paths)
             _require_local_files(obs, paths)
+            upload = plan_upload(ctx, (obs[p] for p in paths))
+            _confirm_large(
+                view,
+                [(p, obs[p].size or 0, None) for p in paths],
+                new_paths=len(paths),
+                yes=yes,
+                confirm=confirm,
+            )
+            run_upload(ctx, upload)
             state = _new_state(ctx, view, state)
             req = ctx.rpc.build(
                 "add",
                 project=_project(ctx),
                 expected_server_epoch=view.server_epoch,
                 expected_revision=view.revision,
-                files=[_content(obs[p]) for p in paths],
+                files=[_content(obs[p], upload.inline) for p in paths],
             )
             record = _pending_record(
                 ctx,
@@ -1365,7 +1781,7 @@ def cmd_diff(ctx: Context, files: list[str]) -> Report:
             raise UsageError(f"Not registered: {', '.join(missing)}", code="not_registered")
     else:
         paths = sorted(view.registered)
-    obs = observe(ctx, paths, max_bytes=view.limits["max_file_bytes"])
+    obs = observe(ctx, paths)
     differing = [
         p for p in paths
         if obs[p].unsafe is None and (not obs[p].exists or obs[p].sha256 != view.registered[p].sha256)
@@ -1373,20 +1789,41 @@ def cmd_diff(ctx: Context, files: list[str]) -> Report:
     for p in paths:
         if obs[p].unsafe:
             report.add(p, f"unsafe: {obs[p].unsafe}", "error")
+    too_large = {
+        p for p in differing
+        if view.registered[p].size > sizes.INLINE_FILE_BYTES
+        or (obs[p].exists and obs[p].data is None)
+    }  # fmt: skip
     statuses = [
         FileStatus(
             p, Kind.REMOTE_AHEAD, None, obs[p].sha256, view.registered[p].sha256, obs[p].exists
         )
         for p in differing
+        if p not in too_large
     ]
     contents = fetch_contents(ctx, view, statuses)
+    try:
+        remote_bytes = {
+            p: c.read_bytes() if isinstance(c, Path) else c for p, c in contents.items()
+        }
+    finally:
+        discard_staged(contents)
     chunks: list[str] = []
     for p in paths:
         if p not in differing:
             if obs[p].unsafe is None:
                 report.add(p, "identical", "same")
             continue
-        remote_b = contents[p]
+        if p in too_large:
+            local_size = sizes.human_bytes(obs[p].size or 0) if obs[p].exists else "missing"
+            report.add(
+                p,
+                f"differs (too large to diff: server "
+                f"{sizes.human_bytes(view.registered[p].size)}, local {local_size})",
+                "warn",
+            )
+            continue
+        remote_b = remote_bytes[p]
         local_b = obs[p].data if obs[p].exists else None
         label_r = f"server:{p} (revision {view.revision}, {short(view.registered[p].sha256)})"
         label_l = f"local:{p}" + ("" if local_b is not None else " (missing)")
@@ -1435,6 +1872,7 @@ def cmd_history(ctx: Context, file: str | None, limit: int) -> Report:
     for r in res.get("revisions", []):
         changes = ", ".join(
             f"{c['path']}{'' if c['registered'] else ' (unregistered)'} {short(c['sha256'], 8)}"
+            + (" (pruned)" if c.get("pruned") else "")
             for c in r.get("changes", [])
         )
         rows.append(
@@ -1484,6 +1922,12 @@ def cmd_restore(
                 report.add(path, f"already identical to revision {revision}", "same")
                 report.summary = "No change"
                 return _finish(report, ctx)
+            if entry.get("pruned"):
+                raise UsageError(
+                    f"{path} at revision {revision} was dropped by the large-file retention policy",
+                    code="blob_pruned",
+                    hint="'offgit retention' shows how many old versions of large files are kept",
+                )
             _require_confirm(
                 confirm,
                 yes,
@@ -1514,6 +1958,39 @@ def cmd_restore(
             report.data["revision"] = result["revision"]
             return _finish(report, ctx)
     raise ConflictError("Server kept changing; nothing was restored", code="stale_revision")
+
+
+def cmd_retention(
+    ctx: Context, keep: int | None, *, yes: bool = False, confirm: Confirm | None = None
+) -> Report:
+    """Show or set how many previous versions of large files the server keeps."""
+    report = ctx.report("retention")
+    if keep is not None and not 0 <= keep <= 1000:
+        raise UsageError("the number of kept versions must be between 0 and 1000")
+    view = fetch_view(ctx)
+    require_project(ctx, view)
+    current = view.retention.get("keep_versions")
+    large = sizes.human_bytes(view.retention.get("large_file_bytes", sizes.LARGE_FILE_BYTES))
+    if keep is not None and keep != current:
+        if isinstance(current, int) and keep < current:
+            _require_confirm(
+                confirm,
+                yes,
+                f"Keep only {keep} previous version(s) of files over {large}? Older versions are "
+                "deleted from the server now and cannot be restored.",
+            )
+        res = ctx.rpc.call("retention", project=_project(ctx), keep_versions=keep)
+        current = res.get("keep_versions")
+        if res.get("pruned"):
+            report.notes.append(f"Dropped {res['pruned']} old version(s) from the server")
+        report.summary = f"Files over {large} now keep {current} previous version(s)"
+        report.summary_style = "ok"
+    else:
+        report.summary = f"Files over {large} keep {current} previous version(s)"
+        report.summary_style = "info"
+    report.data["keep_versions"] = current
+    report.data["large_file_bytes"] = view.retention.get("large_file_bytes")
+    return _finish(report, ctx)
 
 
 def cmd_rebaseline(ctx: Context, *, yes: bool, confirm: Confirm | None) -> Report:
@@ -1643,9 +2120,25 @@ def cmd_doctor(
                     + (f"{age}s ago" if isinstance(age, int) else "never"),
                     None if ok else "warn",
                 )
+                skipped = backup.get("skipped_large_files")
+                if isinstance(skipped, int) and skipped:
+                    check(
+                        "cloud backup coverage",
+                        False,
+                        f"{skipped} large file(s) refused by the backup target; retried every run",
+                        "warn",
+                    )
             else:
                 check("backup", False, "no backup health recorded on server", "warn")
             report.data["limits"] = hello.get("limits")
+            storage = hello.get("storage")
+            if isinstance(storage, dict) and isinstance(storage.get("available_bytes"), int):
+                check(
+                    "server space",
+                    True,
+                    f"{sizes.human_bytes(storage['available_bytes'])} available for uploads",
+                    "info",
+                )
         except OffgitError as exc:
             check("server", False, exc.message)
             failure = exc
@@ -1698,6 +2191,7 @@ __all__ = [
     "cmd_rebaseline",
     "cmd_remove",
     "cmd_restore",
+    "cmd_retention",
     "cmd_status",
     "cmd_sync",
     "open_context",

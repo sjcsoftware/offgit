@@ -12,7 +12,7 @@ from pathlib import Path
 
 from offgit.identity import project_key
 from offgit.paths import validate_rel_path
-from offgit.server.migrations import LATEST, MIGRATIONS
+from offgit.server.migrations import LATEST, MIGRATIONS, apply_migration
 
 SCHEMA_VERSION = LATEST
 MIN_SQLITE = (3, 37, 0)  # STRICT tables
@@ -71,7 +71,7 @@ def open_store(path: Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection
     return conn
 
 
-def check_schema(conn: sqlite3.Connection) -> int:
+def check_schema(conn: sqlite3.Connection, *, allow_older: bool = False) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == 0:
         raise StoreError("invalid_store", "database is not an offgit store (user_version 0)")
@@ -80,7 +80,7 @@ def check_schema(conn: sqlite3.Connection) -> int:
             "schema_too_new",
             f"store schema {version} is newer than this offgit ({SCHEMA_VERSION}); upgrade offgit",
         )
-    if version < SCHEMA_VERSION:
+    if version < SCHEMA_VERSION and not allow_older:
         raise StoreError(
             "migration_required",
             f"store schema {version} needs migration to {SCHEMA_VERSION}; "
@@ -95,7 +95,32 @@ def check_schema(conn: sqlite3.Connection) -> int:
     return int(version)
 
 
-def init_store(path: Path) -> tuple[str, str]:
+def run_migrations(
+    conn: sqlite3.Connection, start: int, blobs_dir: Path, *, set_meta: bool = True
+) -> None:
+    """Upgrade ``conn`` from schema ``start`` to ``LATEST``, one transaction per step."""
+    for version in range(start + 1, LATEST + 1):
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                apply_migration(conn, MIGRATIONS[version], blobs_dir)
+                if conn.execute("PRAGMA foreign_key_check").fetchall():
+                    raise StoreError("invalid_store", f"migration to {version} broke references")
+                if set_meta:
+                    conn.execute(
+                        "UPDATE server_meta SET value=? WHERE key='schema_version'", (str(version),)
+                    )
+                conn.execute(f"PRAGMA user_version = {version}")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
+
+def init_store(path: Path, blobs_dir: Path | None = None) -> tuple[str, str]:
     """Create a new, empty store. Refuses to touch an existing file."""
     check_sqlite_version()
     if path.exists():
@@ -107,10 +132,10 @@ def init_store(path: Path) -> tuple[str, str]:
         try:
             conn.execute("PRAGMA journal_mode = WAL")
             server_id, epoch = str(uuid.uuid4()), str(uuid.uuid4())
+            conn.execute("PRAGMA foreign_keys = OFF")
             conn.execute("BEGIN IMMEDIATE")
             for version in sorted(MIGRATIONS):
-                for stmt in _split_sql(MIGRATIONS[version]):
-                    conn.execute(stmt)
+                apply_migration(conn, MIGRATIONS[version], blobs_dir or path.parent / "blobs")
             conn.executemany(
                 "INSERT INTO server_meta(key, value) VALUES (?, ?)",
                 [
@@ -122,16 +147,13 @@ def init_store(path: Path) -> tuple[str, str]:
             )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
+            conn.execute("PRAGMA foreign_keys = ON")
         finally:
             conn.close()
         os.chmod(path, 0o600)
     finally:
         os.umask(old_umask)
     return server_id, epoch
-
-
-def _split_sql(script: str) -> list[str]:
-    return [s.strip() for s in script.split(";") if s.strip()]
 
 
 def file_sha256(path: Path) -> str:
@@ -150,6 +172,7 @@ class VerifyReport:
     revisions: int = 0
     blobs: int = 0
     blob_bytes: int = 0
+    pruned_blobs: int = 0
     schema_version: int = 0
     server_id: str | None = None
     server_epoch: str | None = None
@@ -167,14 +190,37 @@ class VerifyReport:
             "revisions": self.revisions,
             "blobs": self.blobs,
             "blob_bytes": self.blob_bytes,
+            "pruned_blobs": self.pruned_blobs,
             "schema_version": self.schema_version,
             "server_id": self.server_id,
             "server_epoch": self.server_epoch,
         }
 
 
-def verify_connection(conn: sqlite3.Connection) -> VerifyReport:
-    """Full consistency check: SQLite integrity, FKs, schema, blob digests, manifests."""
+def _hash_path(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    n = 0
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+            n += len(chunk)
+    return h.hexdigest(), n
+
+
+def verify_connection(
+    conn: sqlite3.Connection,
+    blobs_dir: Path | None = None,
+    *,
+    full: bool = False,
+    allow_older: bool = False,
+    missing_ok: bool = False,
+) -> VerifyReport:
+    """Consistency check: SQLite integrity, FKs, schema, blobs, manifests.
+
+    Blob files under ``blobs_dir`` are checked for presence and size, and hashed
+    when ``full``.  Without ``blobs_dir`` only the database is checked.  Missing
+    blob files are tolerated with ``missing_ok`` (backup stages that skipped some).
+    """
     rep = VerifyReport()
     integrity = conn.execute("PRAGMA integrity_check").fetchall()
     if integrity != [("ok",)]:
@@ -184,7 +230,7 @@ def verify_connection(conn: sqlite3.Connection) -> VerifyReport:
     if fk:
         rep.fail(f"foreign_key_check: {len(fk)} violations")
     try:
-        rep.schema_version = check_schema(conn)
+        rep.schema_version = check_schema(conn, allow_older=allow_older)
     except StoreError as exc:
         rep.fail(exc.message)
         return rep
@@ -192,11 +238,33 @@ def verify_connection(conn: sqlite3.Connection) -> VerifyReport:
     rep.server_id, rep.server_epoch = meta.get("server_id"), meta.get("server_epoch")
     conn.execute("BEGIN")
     try:
-        for sha, size, data in conn.execute("SELECT sha256, size, data FROM blobs"):
-            rep.blobs += 1
-            rep.blob_bytes += size
-            if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
-                rep.fail(f"blob {sha[:12]} content does not match its digest/size")
+        legacy = any(r[1] == "data" for r in conn.execute("PRAGMA table_info(blobs)"))
+        if legacy:
+            for sha, size, data in conn.execute("SELECT sha256, size, data FROM blobs"):
+                rep.blobs += 1
+                rep.blob_bytes += size
+                if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+                    rep.fail(f"blob {sha[:12]} content does not match its digest/size")
+        else:
+            for sha, size, pruned in conn.execute("SELECT sha256, size, pruned_at FROM blobs"):
+                if pruned is not None:
+                    rep.pruned_blobs += 1
+                    continue
+                rep.blobs += 1
+                rep.blob_bytes += size
+                if blobs_dir is None:
+                    continue
+                fpath = blobs_dir / sha[:2] / sha
+                try:
+                    have = fpath.stat().st_size
+                except FileNotFoundError:
+                    if not missing_ok:
+                        rep.fail(f"blob {sha[:12]} file is missing")
+                    continue
+                if have != size:
+                    rep.fail(f"blob {sha[:12]} file has the wrong size")
+                elif full and _hash_path(fpath) != (sha, size):
+                    rep.fail(f"blob {sha[:12]} content does not match its digest")
         projects = conn.execute("SELECT id, canonical_remote, revision FROM projects").fetchall()
         rep.projects = len(projects)
         for pid, canonical, head in projects:

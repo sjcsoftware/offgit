@@ -43,12 +43,22 @@ class ServerSettings:
     limits: dict[str, int] = field(default_factory=lambda: clamp_limits({}))
     busy_timeout_ms: int = 5000
     lock_timeout_seconds: float = 15.0
+    # Bytes kept free on the data filesystem; None = min(1 GiB, 5% of the filesystem).
+    free_space_reserve_bytes: int | None = None
     backup: BackupSettings = field(default_factory=BackupSettings)
     config_path: Path | None = None
 
     @property
     def store_path(self) -> Path:
         return self.data_dir / "store.sqlite3"
+
+    @property
+    def blobs_dir(self) -> Path:
+        return self.data_dir / "blobs"
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.data_dir / "uploads"
 
     @property
     def locks_dir(self) -> Path:
@@ -95,7 +105,14 @@ def load_settings(path: str | None = None) -> ServerSettings:
         raw = tomllib.loads(p.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise SettingsError(f"cannot read server config {p}: {exc}") from exc
-    allowed = {"data_dir", "limits", "busy_timeout_ms", "lock_timeout_seconds", "backup"}
+    allowed = {
+        "data_dir",
+        "limits",
+        "busy_timeout_ms",
+        "lock_timeout_seconds",
+        "free_space_reserve_bytes",
+        "backup",
+    }
     unknown = set(raw) - allowed
     if unknown:
         raise SettingsError(f"unknown keys in {p}: {sorted(unknown)}")
@@ -118,6 +135,11 @@ def load_settings(path: str | None = None) -> ServerSettings:
         if not isinstance(val, int | float) or not 0 <= val <= 600:
             raise SettingsError("lock_timeout_seconds must be 0..600")
         settings.lock_timeout_seconds = float(val)
+    if "free_space_reserve_bytes" in raw:
+        val = raw["free_space_reserve_bytes"]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise SettingsError("free_space_reserve_bytes must be a non-negative integer")
+        settings.free_space_reserve_bytes = val
     if "backup" in raw:
         b = raw["backup"]
         if not isinstance(b, dict):

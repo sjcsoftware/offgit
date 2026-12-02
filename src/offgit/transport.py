@@ -4,20 +4,25 @@
 checking, BatchMode, no TTY and no forwarding, and a *fixed* remote command.
 Stdout/stderr are read concurrently with hard byte caps and an overall timeout.
 
+File contents bigger than the inline budget travel over a *stream*
+(:meth:`Transport.open_stream`): one ssh session per batch whose only timeout
+is inactivity, so multi-gigabyte transfers are not cut off by a wall clock.
+
 ``LocalTransport`` runs the real RPC handler in-process with the same framing;
 it exists for tests and is never selected by configuration.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from typing import Any, Protocol
+from collections.abc import Callable, Iterable
+from typing import IO, Any, Protocol
 
 from offgit import __version__
 from offgit.config import ServerConfig
@@ -66,6 +71,21 @@ _REMOTE_EXIT = {
     "path_conflict": EXIT_CONFLICT,
     "epoch_mismatch": EXIT_PARTIAL,
     "request_id_reused": EXIT_PARTIAL,
+    "insufficient_space": EXIT_USAGE,
+    "blob_missing": EXIT_USAGE,
+    "blob_pruned": EXIT_USAGE,
+    "client_too_old": EXIT_USAGE,
+    "unsupported_version": EXIT_USAGE,
+    "upload_offset_mismatch": EXIT_CONFLICT,
+}
+
+_REMOTE_HINTS = {
+    "unsupported_version": "The server runs an older offgit. Upgrade it first "
+    "(on the server: offgitd update, or reinstall with deploy/install-server.sh), "
+    "then run 'offgitd migrate --yes'.",
+    "client_too_old": "Upgrade this offgit client: pipx upgrade offgit",
+    "blob_missing": "Re-run the command; offgit uploads the content again.",
+    "upload_offset_mismatch": "Re-run the command; the upload resumes from the server's copy.",
 }
 
 
@@ -73,14 +93,58 @@ class RemoteError(OffgitError):
     """Structured error returned by the server; the request definitely did not commit."""
 
     def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
-        super().__init__(f"server: {message}", code=code, details=details or {})
+        super().__init__(
+            f"server: {message}", code=code, details=details or {}, hint=_REMOTE_HINTS.get(code)
+        )
         self.exit_code = _REMOTE_EXIT.get(code, EXIT_CONNECTIVITY)
+
+
+class StreamChannel(Protocol):
+    """A bidirectional byte stream to one server process (one request)."""
+
+    def write(self, data: bytes) -> None: ...
+
+    def close_input(self) -> None: ...
+
+    def readline(self, limit: int) -> bytes: ...
+
+    def read(self, n: int) -> bytes: ...
+
+    def close(self) -> None: ...
 
 
 class Transport(Protocol):
     def call(self, payload: bytes, *, timeout: float) -> bytes: ...
 
+    def open_stream(self, *, timeout: float) -> StreamChannel: ...
+
     def describe(self) -> str: ...
+
+
+class _Watchdog:
+    """Calls ``expire`` when no progress was reported for ``timeout`` seconds."""
+
+    def __init__(self, timeout: float, expire: Callable[[], None]) -> None:
+        self.timeout = timeout
+        self.expire = expire
+        self.last = time.monotonic()
+        self.expired = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def touch(self) -> None:
+        self.last = time.monotonic()
+
+    def _run(self) -> None:
+        while not self._stop.wait(min(1.0, self.timeout / 4)):
+            if time.monotonic() - self.last > self.timeout:
+                self.expired = True
+                self.expire()
+                return
+
+    def stop(self) -> None:
+        self._stop.set()
 
 
 def ssh_executable() -> str:
@@ -128,6 +192,114 @@ class SSHTransport:
 
     def call(self, payload: bytes, *, timeout: float) -> bytes:
         return run_bounded(self.argv(), payload, timeout=timeout, what=self.describe())
+
+    def open_stream(self, *, timeout: float) -> StreamChannel:
+        return SSHStream(self.argv(), timeout=timeout, what=self.describe())
+
+
+class SSHStream:
+    """One ssh session used as a raw byte stream, with an inactivity timeout."""
+
+    def __init__(self, argv: list[str], *, timeout: float, what: str) -> None:
+        self.what = what
+        self.timeout = timeout
+        try:
+            self.proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise TransportError(
+                f"cannot start ssh: {exc.strerror}", maybe_sent=False, code="ssh_failed"
+            ) from exc
+        self.err: list[bytes] = []
+        self._stderr = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stderr.start()
+        self.watchdog = _Watchdog(timeout, self.proc.kill)
+
+    def _read_stderr(self) -> None:
+        total = 0
+        assert self.proc.stderr is not None
+        while chunk := self.proc.stderr.read(65536):
+            total += len(chunk)
+            if total <= MAX_STDERR_BYTES:
+                self.err.append(chunk)
+
+    def _check_timeout(self) -> None:
+        if self.watchdog.expired:
+            raise TransportError(
+                f"no progress for {self.timeout:.0f}s talking to {self.what}",
+                maybe_sent=True,
+                code="timeout",
+            )
+
+    def write(self, data: bytes) -> None:
+        assert self.proc.stdin is not None
+        try:
+            self.proc.stdin.write(data)
+        except (BrokenPipeError, ValueError):
+            self._check_timeout()
+            raise BrokenPipeError from None
+        self.watchdog.touch()
+
+    def close_input(self) -> None:
+        assert self.proc.stdin is not None
+        with contextlib.suppress(BrokenPipeError):
+            self.proc.stdin.close()
+
+    def _eof(self) -> None:
+        self._check_timeout()
+        try:
+            code = self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            return
+        if code != 0:
+            self._stderr.join(timeout=1)
+            text = b"".join(self.err).decode("utf-8", "replace").strip()
+            first = text.splitlines()[-1] if text else ""
+            raise TransportError(
+                f"ssh to {self.what} failed (exit {code}){': ' + first[:300] if first else ''}",
+                maybe_sent=code != 255,
+                code="ssh_failed",
+            )
+
+    def readline(self, limit: int) -> bytes:
+        assert self.proc.stdout is not None
+        line = self.proc.stdout.readline(limit + 1)
+        self.watchdog.touch()
+        if not line:
+            self._eof()
+        if len(line) > limit:
+            raise TransportError(
+                f"{self.what} sent an oversized response", maybe_sent=True, code="protocol_error"
+            )
+        return line
+
+    def read(self, n: int) -> bytes:
+        assert self.proc.stdout is not None
+        data = self.proc.stdout.read(n)
+        self.watchdog.touch()
+        if len(data) < n:
+            self._check_timeout()
+        return data
+
+    def close(self) -> None:
+        self.watchdog.stop()
+        for stream in (self.proc.stdin, self.proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self._stderr.join(timeout=1)
 
 
 def run_bounded(argv: list[str], payload: bytes, *, timeout: float, what: str) -> bytes:
@@ -257,6 +429,75 @@ class LocalTransport:
             resp = self.after_response(doc, resp)
         return resp
 
+    def open_stream(self, *, timeout: float) -> StreamChannel:
+        return LocalStream(self)
+
+
+class LocalStream:
+    """Pipes to a server thread running the real stream handler (tests only)."""
+
+    def __init__(self, transport: LocalTransport) -> None:
+        from offgit.server.rpc import serve_io
+
+        self.transport = transport
+        r1, w1 = os.pipe()
+        r2, w2 = os.pipe()
+        srv_in = os.fdopen(r1, "rb")
+        srv_out = os.fdopen(w2, "wb")
+        self._w: IO[bytes] = os.fdopen(w1, "wb")
+        self._r: IO[bytes] = os.fdopen(r2, "rb")
+        self._header = b""
+        self._header_done = False
+
+        def run() -> None:
+            try:
+                serve_io(srv_in, srv_out, transport.settings, store_factory=transport.store_factory)
+            except Exception:  # noqa: S110  # pragma: no cover - surfaced as a broken stream
+                pass
+            finally:
+                srv_in.close()
+                with contextlib.suppress(OSError):
+                    srv_out.close()
+
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+
+    def write(self, data: bytes) -> None:
+        if not self._header_done:
+            self._header += data
+            if b"\n" in self._header:
+                self._header_done = True
+                doc = loads_strict(self._header.split(b"\n", 1)[0])
+                self.transport.calls.append(doc)
+                if self.transport.before_send:
+                    self.transport.before_send(doc)
+        try:
+            self._w.write(data)
+        except (BrokenPipeError, ValueError):
+            raise BrokenPipeError from None
+
+    def close_input(self) -> None:
+        with contextlib.suppress(BrokenPipeError):
+            self._w.close()
+
+    def readline(self, limit: int) -> bytes:
+        return self._r.readline(limit + 1)
+
+    def read(self, n: int) -> bytes:
+        return self._r.read(n)
+
+    def close(self) -> None:
+        for f in (self._w, self._r):
+            with contextlib.suppress(OSError):
+                f.close()
+        self._thread.join(timeout=30)
+
+
+# The server may go quiet for minutes inside a stream (re-hashing a large partial
+# upload before resuming it, fsyncing a huge file); dead links are still caught
+# quickly by ssh's ServerAlive probes.
+STREAM_IDLE_SECONDS = 1800.0
+
 
 class RpcClient:
     def __init__(self, transport: Transport, *, device: str, timeout: float = 120.0) -> None:
@@ -284,15 +525,21 @@ class RpcClient:
         self.bytes_sent += len(payload)
         raw = self.transport.call(payload, timeout=self.timeout)
         self.bytes_received += len(raw)
+        return self._result(self._parse(raw, request["request_id"]))
+
+    def _parse(self, raw: bytes, request_id: str) -> dict[str, Any]:
         try:
             doc = loads_strict(raw)
-            validate_response_envelope(doc, request["request_id"])
+            validate_response_envelope(doc, request_id)
         except ProtocolError as exc:
             raise TransportError(
                 f"invalid response from server: {exc.message}",
                 maybe_sent=True,
                 code="protocol_error",
             ) from exc
+        return doc
+
+    def _result(self, doc: dict[str, Any]) -> dict[str, Any]:
         if doc["server"] is not None:
             self.last_server = doc["server"]
         if not doc["ok"]:
@@ -302,3 +549,84 @@ class RpcClient:
 
     def call(self, operation: str, **fields: Any) -> dict[str, Any]:
         return self.send(self.build(operation, **fields))
+
+    def upload(
+        self,
+        blobs: list[dict[str, Any]],
+        source: Callable[[dict[str, Any]], Iterable[bytes]],
+    ) -> dict[str, Any]:
+        """``blob_put``: stream ``size - offset`` bytes of each blob from ``source(blob)``."""
+        request = self.build("blob_put", blobs=blobs)
+        header = dumps(request)
+        channel = self.transport.open_stream(timeout=max(self.timeout, STREAM_IDLE_SECONDS))
+        try:
+            try:
+                channel.write(header)
+                self.bytes_sent += len(header)
+                for b in blobs:
+                    for chunk in source(b):
+                        channel.write(chunk)
+                        self.bytes_sent += len(chunk)
+                channel.close_input()
+            except BrokenPipeError:
+                pass  # the server stopped reading; its response explains why
+            raw = channel.readline(MAX_MESSAGE_BYTES)
+            self.bytes_received += len(raw)
+            if not raw:
+                raise TransportError(
+                    "connection closed during upload; re-run to resume", maybe_sent=True
+                )
+            return self._result(self._parse(raw, request["request_id"]))
+        finally:
+            channel.close()
+
+    def download(
+        self,
+        project: dict[str, str],
+        blobs: list[dict[str, Any]],
+        sink: Callable[[str, bytes], None],
+    ) -> list[dict[str, Any]]:
+        """``blob_get``: feed each blob's bytes from its offset to ``sink(sha256, chunk)``."""
+        request = self.build("blob_get", project=project, blobs=blobs)
+        header = dumps(request)
+        channel = self.transport.open_stream(timeout=max(self.timeout, STREAM_IDLE_SECONDS))
+        try:
+            try:
+                channel.write(header)
+                channel.close_input()
+            except BrokenPipeError:
+                pass
+            self.bytes_sent += len(header)
+            raw = channel.readline(MAX_MESSAGE_BYTES)
+            self.bytes_received += len(raw)
+            if not raw:
+                raise TransportError("connection closed during download", maybe_sent=False)
+            result = self._result(self._parse(raw, request["request_id"]))
+            entries = result.get("blobs")
+            if not isinstance(entries, list) or [
+                (e.get("sha256"), e.get("offset")) for e in entries if isinstance(e, dict)
+            ] != [(b["sha256"], b["offset"]) for b in blobs]:
+                raise TransportError("server answered a different download", maybe_sent=False)
+            for e in entries:
+                size, length = e.get("size"), e.get("length")
+                if (
+                    not isinstance(size, int)
+                    or not isinstance(length, int)
+                    or length != size - e["offset"]
+                    or length < 0
+                ):
+                    raise TransportError("server sent an invalid download header", maybe_sent=False)
+                left = length
+                while left:
+                    chunk = channel.read(min(1 << 20, left))
+                    if not chunk:
+                        raise TransportError(
+                            "connection closed during download; re-run to resume",
+                            maybe_sent=False,
+                        )
+                    self.bytes_received += len(chunk)
+                    left -= len(chunk)
+                    sink(e["sha256"], chunk)
+            return entries
+        finally:
+            channel.close()

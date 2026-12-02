@@ -1,9 +1,11 @@
-"""offgit RPC protocol v1 (shared by client and server).
+"""offgit RPC protocol v2 (shared by client and server; the server also speaks v1).
 
-One UTF-8 JSON request document on stdin (terminated by EOF), one UTF-8 JSON
-response document on stdout.  Documents are bounded, duplicate keys and
-non-finite numbers are rejected, unexpected fields are rejected, bytes travel
-as strict base64 with SHA-256 + size verification.  See docs/protocol.md.
+One UTF-8 JSON request document on stdin, one UTF-8 JSON response document on
+stdout.  Documents are bounded, duplicate keys and non-finite numbers are
+rejected, unexpected fields are rejected, small file bytes travel inline as
+strict base64 with SHA-256 + size verification.  The two streaming operations
+(``blob_put``/``blob_get``) send one JSON line followed by raw bytes.  See
+docs/protocol.md.
 """
 
 from __future__ import annotations
@@ -22,29 +24,39 @@ from offgit.hashing import is_sha256, sha256_hex
 from offgit.identity import project_key, validate_canonical
 from offgit.paths import validate_rel_path
 
-PROTOCOL_VERSION = 1
-SUPPORTED_VERSIONS = (1,)
+PROTOCOL_VERSION = 2
+SUPPORTED_VERSIONS = (1, 2)
 
 MIB = 1024 * 1024
-MAX_MESSAGE_BYTES = 64 * MIB  # encoded request/response cap (fixed)
+MAX_MESSAGE_BYTES = 64 * MIB  # encoded JSON request/response cap (fixed)
 MAX_STDERR_BYTES = 64 * 1024
+# v1 clients receive every file inline, so they only get what fits the old ceilings.
+V1_MAX_FILE_BYTES = 16 * MIB
+V1_MAX_INLINE_BYTES = 40 * MIB
+# File bytes travel as streams, so sizes are effectively unlimited (bounded by disk space,
+# which is checked before anything is uploaded).  The path count stays bounded because a
+# whole manifest still travels in one JSON message.
+UNLIMITED_BYTES = 2**50
 DEFAULT_LIMITS: dict[str, int] = {
-    "max_file_bytes": 8 * MIB,
-    "max_project_bytes": 32 * MIB,
-    "max_paths": 256,
+    "max_file_bytes": UNLIMITED_BYTES,
+    "max_project_bytes": UNLIMITED_BYTES,
+    "max_paths": 10_000,
 }
-# Hard ceilings: base64(max_project_bytes) plus JSON overhead must fit MAX_MESSAGE_BYTES.
-HARD_LIMITS: dict[str, int] = {
-    "max_file_bytes": 16 * MIB,
-    "max_project_bytes": 40 * MIB,
-    "max_paths": 1024,
-}
+HARD_LIMITS: dict[str, int] = dict(DEFAULT_LIMITS)
 MAX_HISTORY_LIMIT = 1000
 MAX_DEVICE_LEN = 64
+MAX_BLOBS_PER_REQUEST = 20_000
+MAX_KEEP_VERSIONS = 1000
 
-MUTATING_OPERATIONS = frozenset({"init", "push", "add", "remove", "restore", "settle_request"})
-READ_OPERATIONS = frozenset({"hello", "manifest", "projects", "fetch", "history", "get_file"})
-OPERATIONS = MUTATING_OPERATIONS | READ_OPERATIONS
+MUTATING_OPERATIONS = frozenset(
+    {"init", "push", "add", "remove", "restore", "settle_request", "retention"}
+)
+READ_OPERATIONS = frozenset(
+    {"hello", "manifest", "projects", "fetch", "history", "get_file", "blob_status"}
+)
+STREAM_OPERATIONS = frozenset({"blob_put", "blob_get"})
+OPERATIONS = MUTATING_OPERATIONS | READ_OPERATIONS | STREAM_OPERATIONS
+V2_OPERATIONS = frozenset({"blob_status", "retention"}) | STREAM_OPERATIONS
 
 
 def clamp_limits(limits: dict[str, int]) -> dict[str, int]:
@@ -239,26 +251,76 @@ def _list(val: Any, where: str, max_items: int) -> list[Any]:
     return val
 
 
-def decode_content(item: Any, where: str, limits: dict[str, int], *, with_expected: bool) -> dict:
-    """Validate a ``{path, sha256, size, data_b64[, expected_sha256]}`` object and decode it."""
+def decode_content(
+    item: Any, where: str, limits: dict[str, int], *, with_expected: bool, inline_optional: bool
+) -> dict:
+    """Validate a ``{path, sha256, size[, data_b64][, expected_sha256]}`` object and decode it.
+
+    Without ``data_b64`` (v2 only) the bytes must already be on the server (``blob_put``);
+    ``data`` is then ``None``.
+    """
     fields = {"path": None, "sha256": None, "size": None, "data_b64": None}
     if with_expected:
         fields["expected_sha256"] = None
-    obj = _object(item, where, fields)
+    obj = _object(item, where, fields, {"data_b64"} if inline_optional else None)
     path = v_path(obj["path"], f"{where}.path")
     digest = v_sha(obj["sha256"], f"{where}.sha256")
     size = v_nonneg(obj["size"], f"{where}.size")
     if size > limits["max_file_bytes"]:
         raise ProtocolError(f"{where}: {path} exceeds the per-file limit", code="limit_exceeded")
-    data = decode_b64(obj["data_b64"], max_bytes=limits["max_file_bytes"])
+    out: dict[str, Any] = {"path": path, "sha256": digest, "size": size, "data": None}
+    if with_expected:
+        out["expected_sha256"] = v_opt_sha(obj["expected_sha256"], f"{where}.expected_sha256")
+    if "data_b64" not in obj:
+        return out
+    data = decode_b64(obj["data_b64"], max_bytes=min(limits["max_file_bytes"], MAX_MESSAGE_BYTES))
     if len(data) != size:
         raise ProtocolError(f"{where}: {path} size mismatch", code="integrity_error")
     if sha256_hex(data) != digest:
         raise ProtocolError(f"{where}: {path} hash mismatch", code="integrity_error")
-    out = {"path": path, "sha256": digest, "size": size, "data": data}
-    if with_expected:
-        out["expected_sha256"] = v_opt_sha(obj["expected_sha256"], f"{where}.expected_sha256")
+    out["data"] = data
     return out
+
+
+def v_keep_versions(val: Any, where: str) -> int | None:
+    if val is None:
+        return None
+    v = v_nonneg(val, where)
+    if v > MAX_KEEP_VERSIONS:
+        raise _bad(where, f"at most {MAX_KEEP_VERSIONS}")
+    return v
+
+
+def _blob_list(val: Any, where: str, fields: dict[str, Any]) -> list[dict[str, Any]]:
+    items = _list(val, where, MAX_BLOBS_PER_REQUEST)
+    out: list[dict[str, Any]] = []
+    for i, it in enumerate(items):
+        w = f"{where}[{i}]"
+        obj = _object(it, w, fields)
+        out.append({k: (v_sha if k == "sha256" else v_nonneg)(obj[k], f"{w}.{k}") for k in fields})
+    if len({b["sha256"] for b in out}) != len(out):
+        raise _bad(where, "duplicate blobs")
+    return out
+
+
+def v_blob_shas(val: Any, where: str) -> list[str]:
+    items = _list(val, where, MAX_BLOBS_PER_REQUEST)
+    out = [v_sha(s, f"{where}[{i}]") for i, s in enumerate(items)]
+    if len(set(out)) != len(out):
+        raise _bad(where, "duplicate blobs")
+    return out
+
+
+def v_blob_puts(val: Any, where: str) -> list[dict[str, Any]]:
+    out = _blob_list(val, where, {"sha256": None, "size": None, "offset": None})
+    for b in out:
+        if b["offset"] > b["size"]:
+            raise _bad(where, "offset beyond size")
+    return out
+
+
+def v_blob_gets(val: Any, where: str) -> list[dict[str, Any]]:
+    return _blob_list(val, where, {"sha256": None, "offset": None})
 
 
 def _paths_unique(paths: list[str], where: str) -> None:
@@ -290,6 +352,10 @@ _OP_FIELDS: dict[str, dict[str, Validator]] = {
         "revision": v_pos,
     },
     "settle_request": {**_MUTATION_BASE, "target_request_id": v_uuid},
+    "retention": {"project": v_project, "keep_versions": v_keep_versions},
+    "blob_status": {"blobs": v_blob_shas},
+    "blob_put": {"blobs": v_blob_puts},
+    "blob_get": {"project": v_project, "blobs": v_blob_gets},
 }
 
 
@@ -310,7 +376,7 @@ def validate_request(doc: Any, limits: dict[str, int]) -> dict[str, Any]:
             details={"supported": list(SUPPORTED_VERSIONS)},
         )
     op = doc.get("operation")
-    if op not in OPERATIONS:
+    if op not in OPERATIONS or (op in V2_OPERATIONS and version < 2):
         raise ProtocolError(f"unknown operation {op!r}", code="unknown_operation")
     spec = _OP_FIELDS[op]
     allowed = _ENVELOPE | set(spec)
@@ -338,7 +404,9 @@ def validate_request(doc: Any, limits: dict[str, int]) -> dict[str, Any]:
         if not items:
             raise _bad("request.files", "at least one file is required")
         out["files"] = [
-            decode_content(it, f"request.files[{i}]", limits, with_expected=False)
+            decode_content(
+                it, f"request.files[{i}]", limits, with_expected=False, inline_optional=version >= 2
+            )
             for i, it in enumerate(items)
         ]
         _paths_unique([f["path"] for f in out["files"]], "request.files")
@@ -347,7 +415,13 @@ def validate_request(doc: Any, limits: dict[str, int]) -> dict[str, Any]:
         if not items:
             raise _bad("request.changes", "at least one change is required")
         out["changes"] = [
-            decode_content(it, f"request.changes[{i}]", limits, with_expected=True)
+            decode_content(
+                it,
+                f"request.changes[{i}]",
+                limits,
+                with_expected=True,
+                inline_optional=version >= 2,
+            )
             for i, it in enumerate(items)
         ]
         _paths_unique([c["path"] for c in out["changes"]], "request.changes")
@@ -373,9 +447,15 @@ def validate_request(doc: Any, limits: dict[str, int]) -> dict[str, Any]:
 # Response helpers
 
 
-def ok_response(request_id: str | None, server: dict[str, Any], result: Any) -> dict[str, Any]:
+def ok_response(
+    request_id: str | None,
+    server: dict[str, Any],
+    result: Any,
+    *,
+    version: int = PROTOCOL_VERSION,
+) -> dict[str, Any]:
     return {
-        "version": PROTOCOL_VERSION,
+        "version": version,
         "request_id": request_id,
         "ok": True,
         "server": server,
@@ -389,9 +469,11 @@ def error_response(
     code: str,
     message: str,
     details: dict[str, Any] | None = None,
+    *,
+    version: int = PROTOCOL_VERSION,
 ) -> dict[str, Any]:
     return {
-        "version": PROTOCOL_VERSION,
+        "version": version,
         "request_id": request_id,
         "ok": False,
         "server": server,
@@ -449,7 +531,9 @@ def validate_response_envelope(doc: Any, request_id: str) -> dict[str, Any]:
     expected = {"version", "request_id", "ok", "server", "result" if ok is True else "error"}
     if set(doc) != expected:
         raise ProtocolError("response has unexpected shape")
-    if doc["version"] != PROTOCOL_VERSION:
+    # An older server rejects our version with a v1 error document; let it through so the
+    # caller can show the real reason (unsupported_version).
+    if doc["version"] != PROTOCOL_VERSION and not (ok is False and doc["version"] == 1):
         raise ProtocolError(f"server answered with protocol version {doc['version']!r}")
     if doc["request_id"] not in (request_id, None):
         raise ProtocolError("response request_id does not match request")

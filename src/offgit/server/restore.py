@@ -7,6 +7,14 @@ for in-flight requests and blocks new ones until the swap is complete.
 A restored store always gets a NEW server epoch so clients detect the
 rollback and must ``offgit rebaseline``; the server id is preserved unless
 ``new_server_id`` is requested.
+
+Blob files from the stage's ``blobs/`` directory are verified and linked (or
+copied) into the live blob directory before the swap; existing files are kept.
+Snapshots taken by an older offgit (schema 1, blob bytes inside SQLite) are
+migrated on the private copy before it is installed.  If the backup skipped
+some large files (the cloud drive refused them), those versions are marked
+pruned and paths whose current content is gone are unregistered in a new
+``restore-skip`` revision, listed in the result as ``dropped``.
 """
 
 from __future__ import annotations
@@ -15,16 +23,28 @@ import contextlib
 import json
 import os
 import secrets
+import shutil
 import sqlite3
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from offgit.server.backup import BACKUP_FORMAT, STAGE_DB, STAGE_MANIFEST
+from offgit.server.backup import BACKUP_FORMAT, STAGE_BLOBS, STAGE_DB, STAGE_MANIFEST
+from offgit.server.blobs import BlobStore, fsync_dir
+from offgit.server.errors import RpcError
 from offgit.server.locks import LockBusy, flock
-from offgit.server.schema import connect, file_sha256, open_store, utcnow, verify_connection
+from offgit.server.migrations import LATEST, MIGRATIONS
+from offgit.server.schema import (
+    StoreError,
+    connect,
+    file_sha256,
+    run_migrations,
+    utcnow,
+    verify_connection,
+)
 from offgit.server.settings import ServerSettings
+from offgit.server.store import Store
 
 
 class RestoreError(Exception):
@@ -70,18 +90,69 @@ def validate_stage(stage: Path) -> dict[str, Any]:
     digest = file_sha256(db)
     if digest != manifest.get("db_sha256"):
         raise RestoreError("store.sqlite3 does not match the digest recorded in manifest.json")
+    blob_dir = stage / STAGE_BLOBS
+    skipped = {b.get("sha256") for b in manifest.get("skipped_blobs") or [] if isinstance(b, dict)}
     conn = connect(db, readonly=True)
     try:
-        report = verify_connection(conn)
+        report = verify_connection(
+            conn,
+            blob_dir if blob_dir.is_dir() else None,
+            full=True,
+            allow_older=True,
+            missing_ok=True,
+        )
+        missing: list[str] = []
+        if report.ok and blob_dir.is_dir():
+            for (sha,) in conn.execute("SELECT sha256 FROM blobs WHERE pruned_at IS NULL"):
+                if sha not in skipped and not (blob_dir / sha[:2] / sha).is_file():
+                    missing.append(sha)
     finally:
         conn.close()
+    if missing:
+        raise RestoreError(
+            f"backup stage is incomplete: {len(missing)} file(s) missing from {blob_dir} "
+            "that the backup did not skip (was the restic restore complete?)"
+        )
     if not report.ok:
         raise RestoreError("backup database failed verification: " + "; ".join(report.problems[:5]))
     if report.server_id != manifest.get("server_id") or report.server_epoch != manifest.get(
         "server_epoch"
     ):
         raise RestoreError("manifest.json server identity does not match the database")
-    return {"manifest": manifest, "verify": report.to_dict()}
+    return {"manifest": manifest, "verify": report.to_dict(), "skipped": sorted(skipped)}
+
+
+def _install_stage_blobs(settings: ServerSettings, blob_dir: Path) -> int:
+    """Link/copy the stage's (already verified) blob files into the live store."""
+    if not blob_dir.is_dir():
+        return 0
+    store = BlobStore(settings)
+    store.ensure_dirs()
+    todo: list[tuple[str, Path, int]] = []
+    for sub in sorted(blob_dir.iterdir()):
+        for f in sorted(sub.iterdir()):
+            size = f.stat().st_size
+            if store.size_of(f.name) != size:
+                todo.append((f.name, f, size))
+    try:
+        store.require_space(sum(size for _s, _f, size in todo), "the restore")
+    except RpcError as exc:
+        raise RestoreError(exc.message) from exc
+    for sha, src, _size in todo:
+        tmp = settings.uploads_dir / f".restore-{sha}.{secrets.token_hex(4)}"
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o600)
+        fd = os.open(tmp, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        store.install_file(sha, tmp)
+    fsync_dir(settings.uploads_dir)
+    return len(todo)
 
 
 def restore_store(
@@ -106,6 +177,7 @@ def restore_store(
                 timeout=settings.lock_timeout_seconds,
             ),
         ):
+            installed = _install_stage_blobs(settings, stage / STAGE_BLOBS)
             tmp = data_dir / f"store.sqlite3.restore-{secrets.token_hex(4)}"
             src = connect(stage / STAGE_DB, readonly=True)
             dst = sqlite3.connect(str(tmp), isolation_level=None)
@@ -115,6 +187,14 @@ def restore_store(
                 src.close()
             new_epoch = str(uuid.uuid4())
             try:
+                start = dst.execute("PRAGMA user_version").fetchone()[0]
+                if start not in MIGRATIONS and start != LATEST:
+                    raise RestoreError(f"cannot restore a store with schema {start}")
+                if start < LATEST:
+                    try:
+                        run_migrations(dst, start, settings.blobs_dir)
+                    except (StoreError, ValueError, sqlite3.Error) as exc:
+                        raise RestoreError(f"could not upgrade the backup: {exc}") from exc
                 dst.execute("PRAGMA journal_mode = WAL")
                 dst.execute("PRAGMA foreign_keys = ON")
                 dst.execute("BEGIN IMMEDIATE")
@@ -182,11 +262,12 @@ def restore_store(
                 os.fsync(dfd)
             finally:
                 os.close(dfd)
-            conn = open_store(live, busy_timeout_ms=settings.busy_timeout_ms)
+            store = Store(settings)
             try:
-                report = verify_connection(conn)
+                dropped = store.reconcile_missing_blobs()
+                report = verify_connection(store.conn, settings.blobs_dir)
             finally:
-                conn.close()
+                store.close()
             if not report.ok:
                 raise RestoreError(
                     "restored store failed verification; previous store is at " + str(safety_copy)
@@ -204,4 +285,6 @@ def restore_store(
         "previous_store_copy": str(safety_copy) if safety_copy else None,
         "projects": report.projects,
         "revisions": report.revisions,
+        "blobs_installed": installed,
+        "dropped": dropped,
     }

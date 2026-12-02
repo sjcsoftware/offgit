@@ -117,6 +117,21 @@ jobs:
           out=$(ssh -i ~/.ssh/offgit_ed25519 -o BatchMode=yes offgit@localhost id </dev/null || true)
           echo "$out" | grep -q '"ok":false'
           ! echo "$out" | grep -q 'uid='
+      - name: Large file over real SSH (streamed, resumable path) after the store migration
+        run: |
+          if sudo grep -Eq '^(max_file_bytes = 8388608|max_paths = 256)' /etc/offgit/server.toml; then
+            echo "pre-0.1.5 limits still active"; exit 1
+          fi
+          cd /tmp/proj
+          printf '/data/\n' >> .git/info/exclude && mkdir data
+          head -c 50000000 /dev/urandom > data/big.bin
+          offgit add data/big.bin
+          mkdir /tmp/proj2 && cd /tmp/proj2
+          git init -q && git remote add origin https://github.com/ci-example/proj.git
+          printf '/NOTES.md\n/data/\n' >> .git/info/exclude
+          offgit pull
+          cmp /tmp/proj/data/big.bin data/big.bin
+          offgitd verify
       - name: Revoke the device
         run: |
           offgitd remove localhost

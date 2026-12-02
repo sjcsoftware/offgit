@@ -48,6 +48,12 @@ FAKE_RESTIC = textwrap.dedent(
         print("created restic repository")
     elif cmd == "backup":
         src = sys.argv[-1]
+        limit = ctl.get("refuse_over")
+        if limit is not None and any(
+            os.path.getsize(os.path.join(d, f)) > limit for d, _s, fs in os.walk(src) for f in fs
+        ):
+            sys.stderr.write("Fatal: file too large for the remote\\n")
+            sys.exit(1)
         snaps = os.path.join(repo, "snapshots")
         n = len(os.listdir(snaps)) if os.path.isdir(snaps) else 0
         sid = format(n + 1, "x").rjust(64, "0")
@@ -130,6 +136,7 @@ def test_snapshot_consistent_during_writes(project, ctx_for, server, tmp_path) -
         checked = validate_stage(tmp_path / f"snap{n}")
         assert checked["verify"]["ok"] and m["projects"] == 1
         assert sorted(p.name for p in (tmp_path / f"snap{n}").iterdir()) == [
+            "blobs",
             "manifest.json",
             "store.sqlite3",
         ]
@@ -165,7 +172,7 @@ def test_stage_has_no_credentials(project, server, restic) -> None:  # type: ign
     for f in (repo / "snapshots").rglob("*"):
         if f.is_file():
             assert b"super-secret-restic-password" not in f.read_bytes()
-            assert f.name in ("store.sqlite3", "manifest.json")
+            assert f.name in ("store.sqlite3", "manifest.json") or f.parent.parent.name == "blobs"
 
 
 @pytest.mark.parametrize("code", [1, 3])

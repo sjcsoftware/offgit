@@ -50,7 +50,7 @@ What it does (idempotent; re-run it for upgrades):
 | user `offgit` | system user, shell `/bin/sh`, no usable password, no sudo | SSH identity for RPC only |
 | `/opt/offgit/venv` | root, not writable by `offgit` | immutable application |
 | `/etc/offgit/server.toml` | `root:offgit 0640` | server settings (never overwritten) |
-| `/var/lib/offgit/` | `offgit 0700` | `store.sqlite3` (0600), `locks/`, `secrets/`, `.ssh/` |
+| `/var/lib/offgit/` | `offgit 0700` | `store.sqlite3` (0600), `blobs/` (file contents), `uploads/` (partial uploads), `locks/`, `secrets/`, `.ssh/` |
 | `/etc/systemd/system/offgit-backup*.{service,timer}` | root | backup only (not enabled by default) |
 
 The service user's shell must stay a real shell (`/bin/sh`). `sshd` runs forced commands through
@@ -151,14 +151,26 @@ configuration.
 offgitd update            # latest release; --check to only look, --version X.Y.Z to pin
 ```
 
-`offgitd update` re-runs the release's installer as root: it snapshots the store into
-`/var/lib/offgit/pre-upgrade/`, upgrades `/opt/offgit/venv`, refreshes the systemd units, and
-verifies the store. Clients upgrade themselves with `offgit update`.
+`offgitd update` re-runs the release's installer as root. It:
+- snapshots the store into `/var/lib/offgit/pre-upgrade/`;
+- upgrades `/opt/offgit/venv` and refreshes the systemd units;
+- runs `offgitd migrate --yes` (a no-op when the schema is current), then verifies the store.
 
-If a new release changes the store schema, RPC answers `migration_required` until you run
-`offgitd migrate --yes`, which takes its own consistent pre-migration copy. Clients and servers
-negotiate the protocol version, and a mismatch fails clearly (`unsupported_version`). Upgrade
-the server first, then clients.
+Clients upgrade themselves with `offgit update`.
+
+Snapshots hard-link file contents, so they cost little space at first. They do keep versions
+that were dropped later from being freed, so delete old `pre-upgrade/` snapshots once an upgrade
+has proven itself.
+
+If a new release changes the store schema, RPC answers `migration_required` until
+`offgitd migrate --yes` has run (the installer does it). Migration takes its own consistent
+pre-migration copy. Clients and servers negotiate the protocol version, and a mismatch fails
+clearly (`unsupported_version`). Upgrade the server first, then clients.
+
+**0.1.5** moves file contents out of SQLite into `blobs/` (schema 2) and speaks protocol v2,
+which 0.1.4 servers reject. The installer also comments out the old default
+`max_file_bytes = 8388608` / `max_project_bytes = 33554432` / `max_paths = 256` lines in
+`server.toml`. Values you changed yourself are kept and still apply.
 
 ## Admin commands
 
@@ -166,11 +178,17 @@ Store commands re-run themselves as the `offgit` user through `sudo`, so plain `
 works from your admin account. The installer links `offgitd` into `/usr/local/bin`.
 
 ```sh
-offgitd info          # paths, identity, usage, backup health
-offgitd verify        # integrity, FKs, blob digests, manifests
+offgitd info          # paths, identity, usage, disk space, backup health
+offgitd verify        # integrity, FKs, blob files (re-hashed; --quick: sizes only), manifests
 offgitd projects
 offgitd export --project github.com/o/r --destination /tmp/o-r-export
+offgitd gc            # delete dropped versions, unreferenced files and partial uploads > 7 days old
 ```
+
+Disk space: uploads are refused up front when they would leave less than
+`free_space_reserve_bytes` free (`server.toml`; default: the smaller of 1 GiB and 5 % of the
+disk). Versions of files over 1 GiB beyond each project's `offgit retention` are deleted
+automatically.
 
 `export` writes `manifest.json` plus `files/<path>` into a new empty directory, from one
 consistent read. It is for humans and is not a transport or a backup.

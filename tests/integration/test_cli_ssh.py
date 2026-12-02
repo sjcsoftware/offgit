@@ -206,3 +206,17 @@ def test_diff_and_history_cli(ws, make_repo) -> None:  # type: ignore[no-untyped
     p = run_offgit(ws, "history")
     assert p.returncode == 0 and "init" in p.stdout
     git(ws, "status")
+
+
+def test_large_file_streams_over_ssh(ws, make_repo, server) -> None:  # type: ignore[no-untyped-def]
+    big = os.urandom(20 * 1024 * 1024)  # over the 8 MiB inline limit: blob_put / blob_get
+    (ws / "docs").mkdir()
+    (ws / "docs" / "big.bin").write_bytes(big)
+    proc = run_offgit(ws, "init", "-f", "AGENTS.md", "docs/big.bin")
+    assert proc.returncode == 0, proc.stderr
+    other = make_repo("ws2/reflop")
+    proc = run_offgit(other, "pull")
+    assert proc.returncode == 0, proc.stderr
+    assert (other / "docs" / "big.bin").read_bytes() == big
+    proc = run_offgit(other, "diff", "docs/big.bin")
+    assert proc.returncode == 0, proc.stderr

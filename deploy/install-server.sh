@@ -195,6 +195,14 @@ run install -d -m 0750 -o root -g "${SERVICE_USER}" "${CONF_DIR}"
 if [[ ! -e "${CONF_DIR}/server.toml" ]]; then
   run install -m 0640 -o root -g "${SERVICE_USER}" "${SCRIPT_DIR}/server.toml.example" "${CONF_DIR}/server.toml"
 fi
+# Up to 0.1.4 the example pinned the old small-file caps; comment out exactly those default
+# lines so upgraded servers get the 0.1.5 behaviour (only free disk space limits size).
+# Values an administrator changed are kept.
+OLD_LIMITS='^(max_file_bytes = 8388608|max_project_bytes = 33554432|max_paths = 256)[[:space:]]*$'
+if grep -Eqs "${OLD_LIMITS}" "${CONF_DIR}/server.toml"; then
+  echo "server.toml: commenting out the pre-0.1.5 default size limits"
+  run sed -i -E "s/${OLD_LIMITS}/# \\1  # pre-0.1.5 default, no longer applied/" "${CONF_DIR}/server.toml"
+fi
 
 # 7. Store (created once; existing stores are kept; back up before upgrades that migrate).
 if [[ ! -e "${DATA_DIR}/store.sqlite3" ]]; then
@@ -203,8 +211,12 @@ if [[ ! -e "${DATA_DIR}/store.sqlite3" ]]; then
 else
   echo "store exists: ${DATA_DIR}/store.sqlite3 (kept)"
   if [[ "${DRY_RUN}" -eq 0 ]]; then
+    # schema upgrades (e.g. 0.1.5 moves file contents out of SQLite); keeps a pre-migration copy
     sudo -u "${SERVICE_USER}" env OFFGIT_SERVER_CONFIG="${CONF_DIR}/server.toml" \
-      "${VENV}/bin/offgitd" verify || {
+      "${VENV}/bin/offgitd" migrate --yes || {
+        echo "warning: store migration failed; see docs/server-setup.md#upgrades" >&2; }
+    sudo -u "${SERVICE_USER}" env OFFGIT_SERVER_CONFIG="${CONF_DIR}/server.toml" \
+      "${VENV}/bin/offgitd" verify --quick || {
         echo "warning: store verification failed or migration required; see docs/server-setup.md#upgrades" >&2; }
   fi
 fi

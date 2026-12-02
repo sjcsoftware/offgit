@@ -6,6 +6,32 @@
   ignores and does not track, recursively. It combines with `-f`. Symlinks, other non-regular files
   and nested repositories are skipped with a warning; a directory with no ignored files is an
   error. The server's path limit is checked before any file is read.
+- **Large files and big projects.** The 8 MiB per-file, 32 MiB per-project and 256-path caps
+  are gone. Files of any size sync: they are streamed in 1 MiB chunks, hashed on the fly, never
+  held in memory, and uploads resume after an interruption. Projects can hold up to 10,000 paths.
+  Large files are otherwise handled like small ones (status, diff, conflicts, history, restore).
+- **Confirmation for big uploads.** `init`, `add`, `push` and `sync` ask before uploading a file
+  over 1 GiB, taking a project past 5 GiB, or registering more than 512 paths. `--yes` accepts;
+  in non-interactive use the command exits 2 without changing anything.
+- **Server space check.** The client asks the server how much space is free before it uploads,
+  and refuses up front (`insufficient_space`, exit 2) if the upload would leave less than
+  `free_space_reserve_bytes`. The server enforces the same check.
+- **`offgit retention [N]`.** For files over 1 GiB, the server keeps the current version plus N
+  previous ones (default 1; 0 keeps only the current one). Older versions are deleted and show
+  as `pruned` in `history`. Raising N is refused if the server lacks the space.
+- **Cloud backup of large files.** The backup stage now contains the file contents
+  (hard-linked). If the cloud upload fails and the snapshot has files over 1 GiB, offgit backs up
+  everything else and records the skipped files (`offgitd backup-status`: `skipped_large`;
+  `offgit status` and `offgit doctor` show the count). Every later backup retries them. A
+  restore from such a backup unregisters paths whose current content is missing and lists them.
+- **Server:** file contents now live in `/var/lib/offgit/blobs/` instead of SQLite (schema 2;
+  `offgitd migrate`). New `offgitd gc` deletes dropped versions, unreferenced files and stale
+  partial uploads. `offgitd verify` re-hashes every file (`--quick` checks sizes only), and
+  `offgitd info` shows disk space. `diff` reports files over 8 MiB as differing, without an
+  inline diff.
+- **Upgrade the server first.** Clients speak protocol v2, which 0.1.4 servers reject with
+  `unsupported_version`. The installer (`offgitd update`) runs `offgitd migrate --yes` and
+  comments out the old default limits in `/etc/offgit/server.toml`. Custom values are kept.
 
 ## 0.1.4 — 2026-12-02
 

@@ -57,9 +57,19 @@ experience > performance.
 12. **Release gate.** `release.yml` runs the whole CI workflow (unit/integration/e2e on Linux and
     macOS, plus a real root install/upgrade/admin/SSH job on Ubuntu 24.04) and publishes only
     if all of it passes.
-13. **Server limits** are configurable only downwards from hard ceilings (16 MiB per file, 40 MiB
-   per project, 1024 paths), so that base64 of a full project always fits the fixed 64 MiB
-   message cap.
+13. **No size caps; disk space is the limit** (0.1.5). Until 0.1.4 every byte travelled as
+    base64 inside one JSON message and lived in SQLite, so files were capped at 8 MiB and
+    projects at 32 MiB / 256 paths.
+    - Files over 8 MiB are now streamed raw and resumably, and stored as content-addressed files
+      next to the database.
+    - Uploads are refused up front when the server lacks the space.
+    - The client asks before a file goes over 1 GiB, a project over 5 GiB, or 512 files.
+    - Old versions of files over 1 GiB are pruned beyond a per-project retention (default: the
+      current version plus 1 previous one), so a frequently changed 20 GiB file cannot fill the
+      disk.
+    - Paths stay capped at 10,000 per project, because a manifest must still fit one 64 MiB
+      JSON message.
+    - The administrator can set lower `[limits]`.
 
 ## Notable choices within the spec
 
@@ -74,7 +84,7 @@ experience > performance.
   flags they are refused as ambiguous.
 - **Every mutating command settles pending requests and recovers journals first.** Read-only
   commands (`status`, `diff`, `list`, `history`, dry runs) only report them and never write.
-- **Full manifest per revision** (simple at ≤ 256 paths) rather than deltas. Tombstones keep the
+- **Full manifest per revision** (simple at ≤ 10,000 paths) rather than deltas. Tombstones keep the
   last blob hash, so history and restores never lose content.
 - **Server epoch check before anything else** on mutating client commands. A restored server can
   never be written to by a client whose bases describe the old timeline.
