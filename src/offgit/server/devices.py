@@ -313,7 +313,7 @@ def run_keys_op(
     op: str,
     path: Path,
     user: str,
-    server_binary: str,
+    server_binary: str | None,
     *,
     label: str | None = None,
     key: PublicKey | None = None,
@@ -328,7 +328,8 @@ def run_keys_op(
             assert label
             return keys_remove(path, label)
         return keys_list(path)
-    argv = ["sudo", "-u", user, "--", server_binary, "keys", op, "--authorized-keys", str(path)]
+    binary = server_binary or installed_binary()
+    argv = ["sudo", "-u", user, "--", binary, "keys", op, "--authorized-keys", str(path)]
     stdin = None
     if op == "add":
         assert key and label and command

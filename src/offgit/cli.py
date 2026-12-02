@@ -552,6 +552,19 @@ def update(
     _run(g, "update", run)
 
 
+@app.command("version")
+def version_cmd() -> None:
+    """Show the offgit version."""
+    typer.echo(f"offgit {__version__}")
+
+
+@app.command("help")
+def help_cmd(ctx: typer.Context) -> None:
+    """Show this help."""
+    assert ctx.parent is not None
+    typer.echo(ctx.parent.get_help())
+
+
 def main() -> None:
     app(prog_name="offgit")
 

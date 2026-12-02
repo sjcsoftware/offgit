@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:   # release.yml runs this whole workflow and publishes only if it passes
 
 permissions:
   contents: read
@@ -43,12 +44,82 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.1  # no floating major tag upstream
       - name: Build sdist and wheel
         run: uv build
-      - name: Install wheel as a tool and smoke test
+      - name: Install wheel as a tool; the client package must not ship offgitd
         run: |
           uv tool install dist/offgit-*.whl
           offgit --version
-          offgitd --version
+          offgit version
+          test ! -e "$(dirname "$(command -v offgit)")/offgitd"
       - name: Installer syntax and dry run
         run: |
           bash -n deploy/install-server.sh
           deploy/install-server.sh --dry-run
+
+  # Exactly what an operator does on a fresh Ubuntu server, as root and as a normal admin.
+  server-install:
+    name: server (root install, upgrade, admin use, offgitd add over SSH, sync)
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.1  # no floating major tag upstream
+      - name: Baseline - install the previous release with its own curl installer
+        run: |
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          prev=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --json tagName -q '.[].tagName' | grep -vx "v$version" | head -n 1)
+          echo "previous release: ${prev:-none}"
+          if [ -n "$prev" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$prev/deploy/install-server.sh" \
+              | sudo bash -s -- --version "$prev"
+          fi
+      - name: Upgrade to this commit under umask 077 (the condition that broke 0.1.2)
+        run: sudo bash -c 'umask 077; exec deploy/install-server.sh'
+      - name: Installed files are world-readable; offgitd exists only in the server venv
+        run: |
+          site=$(/opt/offgit/venv/bin/python -c "import sysconfig;print(sysconfig.get_paths()['purelib'])")
+          test "$(stat -c %a "$site/offgit/server")" = 755
+          test "$(stat -c %a "$site/offgit/server/cli.py")" = 644
+          test -x /opt/offgit/venv/bin/offgitd
+          test "$(readlink /usr/local/bin/offgitd)" = /opt/offgit/venv/bin/offgitd
+          version=$(python3 -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+          test "$(offgitd --version)" = "offgitd $version"
+          test "$(offgitd version)" = "offgitd $version"
+          id offgit | grep -vqE '\b(sudo|admin|wheel)\b'
+      - name: Admin account runs store commands (re-exec as the offgit user)
+        run: |
+          offgitd verify
+          offgitd info --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "server_id" in d, d'
+          offgitd devices
+      - name: Device setup - install the client and let offgitd add configure it over real SSH
+        run: |
+          sudo systemctl start ssh
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+          ssh-keyscan -t ed25519 localhost >> ~/.ssh/known_hosts 2>/dev/null
+          uv tool install .
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          test ! -e "$HOME/.local/bin/offgitd"
+          offgitd add "$USER@localhost" --server-host localhost
+          offgitd add "$USER@localhost" --server-host localhost   # idempotent
+          offgitd devices | grep -q '^localhost '
+          test "$(sudo grep -c 'offgit:localhost' /var/lib/offgit/.ssh/authorized_keys)" = 1
+      - name: Sync through the forced-command key; the key cannot run commands
+        run: |
+          offgit doctor
+          mkdir /tmp/proj && cd /tmp/proj
+          git init -q && git remote add origin https://github.com/ci-example/proj.git
+          printf '/NOTES.md\n' >> .git/info/exclude && echo hello > NOTES.md
+          offgit init -f NOTES.md
+          echo more >> NOTES.md && offgit push
+          offgit status --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["fully_synchronized"], d'
+          out=$(ssh -i ~/.ssh/offgit_ed25519 -o BatchMode=yes offgit@localhost id </dev/null || true)
+          echo "$out" | grep -q '"ok":false'
+          ! echo "$out" | grep -q 'uid='
+      - name: Revoke the device
+        run: |
+          offgitd remove localhost
+          cd /tmp/proj
+          set +e; offgit status >/dev/null 2>&1; rc=$?; set -e
+          test "$rc" = 3

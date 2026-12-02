@@ -1,6 +1,6 @@
 # Test report
 
-Report for 0.1.3, run on 2026-12-02.
+Report for 0.1.4, run on 2026-12-02.
 
 **Environment:** Ubuntu 24.04 x86-64, Git 2.43.0, OpenSSH 9.6p1, SQLite 3.47.1 (uv CPython) /
 3.45 (system), uv 0.11.14. restic 0.20.0 (official release binary, checksum verified) was put
@@ -18,7 +18,7 @@ uv run pytest -ra                # 267 passed, 1 skipped (restic not installed)
 PATH=/path/to/restic:$PATH uv run pytest      # 268 passed
 for v in 3.11 3.12 3.13; do uv run --isolated --python $v --all-groups pytest -q; done
 #   3.11: 268 passed · 3.12: 268 passed · 3.13: 268 passed   (restic on PATH)
-uv build && uv tool install dist/offgit-0.1.3-py3-none-any.whl   # offgit/offgitd 0.1.3
+uv build && uv tool install dist/offgit-0.1.4-py3-none-any.whl   # offgit 0.1.4 (no offgitd on clients)
 deploy/install-server.sh --dry-run                               # plan printed, exit 0
 systemd-analyze verify deploy/*.service deploy/*.timer           # only "binary not installed here"
 ```
@@ -54,6 +54,21 @@ systemd-analyze verify deploy/*.service deploy/*.timer           # only "binary 
 9. `offgitd export` writes a readable manifest and files.
 10. `git status --porcelain --untracked-files=all` is empty in both clones, `git ls-files` lists
     only `README.md`, and every selected file is reported by `git check-ignore`.
+
+## CI server job (runs as root on a GitHub Ubuntu 24.04 VM; gates every release)
+
+`.github/workflows/ci.yml` → `server-install`:
+
+1. installs the previous release with that release's own curl installer
+2. upgrades to the commit under `umask 077` (the 0.1.2 failure mode)
+3. checks that `/opt/offgit` is world-readable (755/644), that `offgitd` exists only in the server
+   venv and in `/usr/local/bin`, that the reported version matches, and that `offgit` has no admin
+   groups
+4. as the normal `runner` admin account: `offgitd verify`, `info`, `devices` (re-exec via sudo)
+5. `uv tool install .` as the "device", `offgitd add $USER@localhost` twice (idempotent), and no
+   `offgitd` on the client
+6. `offgit doctor`, `init`, `push`, `status` through the forced-command key; the key cannot run `id`
+7. `offgitd remove`, then `offgit status` exits 3
 
 ## Not run here (pending manual smoke tests)
 

@@ -180,3 +180,14 @@ def run_offgit(
         timeout=60,
         check=False,
     )
+
+
+def write_offgitd(directory: Path) -> Path:
+    """The same wrapper deploy/install-server.sh writes into the server venv."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "offgitd"
+    path.write_text(
+        f"#!{sys.executable}\nimport sys\nfrom offgit.server.cli import main\nsys.exit(main())\n"
+    )
+    path.chmod(0o755)
+    return path

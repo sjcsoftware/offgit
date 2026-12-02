@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import git, run_offgit
+from conftest import git, run_offgit, write_offgitd
 
 SSHD = next((p for p in ("/usr/sbin/sshd", "/usr/local/sbin/sshd") if os.access(p, os.X_OK)), None)
 pytestmark = pytest.mark.skipif(
@@ -43,9 +43,7 @@ def sshd(tmp_path: Path, server, monkeypatch):  # type: ignore[no-untyped-def]
         subprocess.run(
             ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / key)], check=True
         )
-    server_bin = Path(sys.executable).parent / "offgitd"
-    if not server_bin.exists():
-        pytest.skip("offgitd entry point not installed in this environment")
+    server_bin = write_offgitd(tmp_path / "server-bin")
     (d / "authorized_keys").write_text(
         f'restrict,command="env OFFGIT_SERVER_CONFIG={server.config_path} {server_bin} rpc" '
         + (d / "clientkey.pub").read_text()
@@ -193,20 +191,22 @@ def test_offgitd_add_devices_remove(sshd, make_repo, server, tmp_path, monkeypat
     )
     admin_ssh.chmod(0o755)
 
+    offgitd_bin = write_offgitd(tmp_path / "server-bin")
+
     def offgitd(*args: str) -> subprocess.CompletedProcess[str]:
         env = dict(
             os.environ, OFFGIT_SSH=str(admin_ssh), OFFGIT_SERVER_CONFIG=str(server.config_path)
         )
         common = ["--service-user", user, "--authorized-keys", str(d / "authorized_keys")]
         return subprocess.run(
-            [str(venv_bin / "offgitd"), *args, *common],
+            [str(offgitd_bin), *args, *common],
             capture_output=True,
             text=True,
             env=env,
             timeout=120,
         )
 
-    add = [f"{user}@127.0.0.1", "--port", str(port), "--name", "laptop", "--server-host", "127.0.0.1",
+    add = [f"{user}@127.0.0.1", "--server-binary", str(offgitd_bin), "--port", str(port), "--name", "laptop", "--server-host", "127.0.0.1",
            "--server-port", str(port), "--host-key", str(d / "hostkey.pub")]  # fmt: skip
     p = offgitd("add", *add)
     assert p.returncode == 0, p.stdout + p.stderr

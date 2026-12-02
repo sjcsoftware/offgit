@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.4 — unreleased
+
+- `offgitd` is no longer installed on client machines. The PyPI package only provides `offgit`,
+  and the server installer creates `/opt/offgit/venv/bin/offgitd` (linked from
+  `/usr/local/bin`). On clients, `offgit update` removes the stray `offgitd`.
+- `offgit version` / `offgit help` and `offgitd version` / `offgitd help`.
+- Release gate: publishing now requires the full CI, including a new job that does a real root
+  install on Ubuntu 24.04. That job upgrades from the previous release under umask 077, runs
+  `offgitd` from a normal admin account, runs `offgitd add` over real SSH, syncs through the
+  forced-command key, and revokes the device. It covers both bugs fixed in 0.1.2 and 0.1.3.
+
 ## 0.1.3 — 2026-12-02
 
 - Fix: `offgitd update` left the upgraded package readable only by root. The installer

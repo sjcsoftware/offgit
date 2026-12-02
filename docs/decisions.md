@@ -51,7 +51,13 @@ experience > performance.
     venv pip) and refuses system-Python installs. `offgitd update` downloads the release's own
     installer over HTTPS and runs it as root. The installer takes a store snapshot before
     touching the application.
-11. **Server limits** are configurable only downwards from hard ceilings (16 MiB per file, 40 MiB
+11. **One package, server entry point created by the installer.** `offgit` on PyPI only
+    installs the client command. `offgitd` is written into `/opt/offgit/venv/bin` by
+    `install-server.sh`, so laptops never get a server command that cannot work there.
+12. **Release gate.** `release.yml` runs the whole CI workflow (unit/integration/e2e on Linux and
+    macOS, plus a real root install/upgrade/admin/SSH job on Ubuntu 24.04) and publishes only
+    if all of it passes.
+13. **Server limits** are configurable only downwards from hard ceilings (16 MiB per file, 40 MiB
    per project, 1024 paths), so that base64 of a full project always fits the fixed 64 MiB
    message cap.
 

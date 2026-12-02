@@ -523,11 +523,11 @@ def devices(
     json_out: JsonOpt = False,
 ) -> None:
     """List devices authorized to sync with this server."""
-    from offgit.server.devices import DeviceError, installed_binary, run_keys_op
+    from offgit.server.devices import DeviceError, run_keys_op
 
     path = _keys_path(service_user, authorized_keys)
     try:
-        items = run_keys_op("list", path, service_user, installed_binary())
+        items = run_keys_op("list", path, service_user, None)
     except (DeviceError, OSError) as exc:
         _fail(str(exc))
     human = "\n".join(
@@ -545,12 +545,12 @@ def remove(
     authorized_keys: Annotated[Path | None, typer.Option("--authorized-keys", hidden=True)] = None,
 ) -> None:
     """Revoke a device's access (its files and the server's history are untouched)."""
-    from offgit.server.devices import DeviceError, installed_binary, run_keys_op, validate_label
+    from offgit.server.devices import DeviceError, run_keys_op, validate_label
 
     path = _keys_path(service_user, authorized_keys)
     try:
         validate_label(name)
-        n = run_keys_op("remove", path, service_user, installed_binary(), label=name)
+        n = run_keys_op("remove", path, service_user, None, label=name)
     except (DeviceError, OSError) as exc:
         _fail(str(exc), 2)
     if not n:
@@ -659,6 +659,19 @@ def update(
     if proc.returncode != 0:
         _fail(f"installer failed (exit {proc.returncode}); the previous version keeps running", 1)
     typer.echo(f"✓ offgitd updated to {target}")
+
+
+@app.command("version")
+def version_cmd() -> None:
+    """Show the offgitd version."""
+    typer.echo(f"offgitd {__version__}")
+
+
+@app.command("help")
+def help_cmd(ctx: typer.Context) -> None:
+    """Show this help."""
+    assert ctx.parent is not None
+    typer.echo(ctx.parent.get_help())
 
 
 def main() -> None:

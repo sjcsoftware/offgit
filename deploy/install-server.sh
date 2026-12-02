@@ -173,6 +173,15 @@ if [[ ! -x "${VENV}/bin/python" ]]; then
   run python3 -m venv "${VENV}"
 fi
 run "${VENV}/bin/python" -m pip install --upgrade --no-input --disable-pip-version-check "${SOURCE}"
+# offgitd is a server-only command: the PyPI package installs only the client ("offgit"),
+# so the server entry point is created here, inside the server's own venv.
+echo "+ write ${VENV}/bin/offgitd"
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  printf '#!%s\nimport sys\nfrom offgit.server.cli import main\nsys.exit(main())\n' \
+    "${VENV}/bin/python" > "${VENV}/bin/offgitd.tmp"
+  chmod 0755 "${VENV}/bin/offgitd.tmp"
+  mv -f "${VENV}/bin/offgitd.tmp" "${VENV}/bin/offgitd"
+fi
 run chown -R root:root "${APP_DIR}"
 run chmod -R a+rX,go-w "${APP_DIR}"   # also repairs installs damaged by offgitd 0.1.1/0.1.2 update
 run ln -sfn "${VENV}/bin/offgitd" /usr/local/bin/offgitd
