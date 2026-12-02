@@ -67,6 +67,11 @@ experience > performance.
   Typer and Rich.
 - **`init -f A B C`** is implemented by treating extra positional arguments after `-f` as more
   files. Repeated `-f` also works. Tested through the real CLI.
+- **`init -r DIR`** expands a directory with `git ls-files --others --ignored --exclude-standard`,
+  so Git alone decides what is ignored. Tracked files are left out; symlinks, other non-regular
+  files and nested repositories are skipped with a warning. Each file is still re-checked like an
+  explicit `-f` path. Extra positional arguments go to `-r` when only `-r` is given; with both
+  flags they are refused as ambiguous.
 - **Every mutating command settles pending requests and recovers journals first.** Read-only
   commands (`status`, `diff`, `list`, `history`, dry runs) only report them and never write.
 - **Full manifest per revision** (simple at ≤ 256 paths) rather than deltas. Tombstones keep the

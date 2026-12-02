@@ -179,6 +179,18 @@ def tracked_paths(root: str, paths: Iterable[str]) -> set[str]:
     return set(_nul_list(out)) & set(plist)
 
 
+def ignored_untracked_under(root: str, directory: str) -> list[str]:
+    """Untracked files under ``directory`` that Git ignores (all ignore sources).
+
+    ``directory`` is relative to ``root``; ``""`` means the whole worktree.  Nested
+    repositories appear as entries ending in ``/``; callers decide what to do with them.
+    """
+    args = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]
+    if directory:
+        args += ["--", directory]
+    return sorted(_nul_list(run_git(args, root).stdout))
+
+
 def ignore_hint(path: str) -> str:
     return (
         f"Add an exact ignore rule, e.g. append '/{path}' to .git/info/exclude (private) "

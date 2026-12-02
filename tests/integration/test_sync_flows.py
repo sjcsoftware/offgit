@@ -99,6 +99,47 @@ def test_init_refuses_existing_project_and_bad_files(pair, make_repo, ctx_for) -
     assert not LocalStore(str(c / ".git")).state_path.exists()
 
 
+def test_init_directory_registers_ignored_untracked_files(make_repo, ctx_for) -> None:  # type: ignore[no-untyped-def]
+    a = make_repo(
+        "a",
+        files={
+            "AGENTS.md": b"agents",
+            "docs/a.md": b"a",
+            "docs/sub/b.bin": b"\x00b",
+            "docs/tracked.md": b"tracked",
+            "notes/plain.md": b"not ignored",
+        },
+    )
+    git(a, "add", "-f", "docs/tracked.md")
+    git(a, "commit", "-q", "-m", "track one file inside an ignored dir")
+    os.symlink("a.md", a / "docs" / "link.md")
+    rep = cmd_init(ctx_for(a), ["AGENTS.md", "docs/a.md"], ["./docs/"])
+    assert states(rep) == {
+        "AGENTS.md": "uploaded",
+        "docs/a.md": "uploaded",
+        "docs/sub/b.bin": "uploaded",
+        "docs/link.md": "skipped: not a regular file",
+    }
+    b = make_repo("b", remote=SSH_REMOTE)
+    cmd_pull(ctx_for(b))
+    assert (b / "docs" / "sub" / "b.bin").read_bytes() == b"\x00b"
+    assert not (b / "docs" / "tracked.md").exists()
+    assert not (b / "docs" / "link.md").exists()
+
+    c = make_repo("c", remote="https://github.com/other/proj.git", files={"notes/x.md": b"x"})
+    for dirs, code in (
+        (["notes"], "no_ignored_files"),
+        (["missing"], "dir_missing"),
+        (["README.md"], "not_a_directory"),
+    ):
+        with pytest.raises(UsageError) as ei:
+            cmd_init(ctx_for(c), [], dirs)
+        assert ei.value.code == code
+    with pytest.raises(OffgitError):
+        cmd_init(ctx_for(c), [], ["../a"])
+    assert not LocalStore(str(c / ".git")).state_path.exists()
+
+
 def test_same_basename_different_remote_isolated(pair, make_repo, ctx_for) -> None:  # type: ignore[no-untyped-def]
     other = make_repo(
         "ws2/reflop", remote="https://github.com/someone/reflop.git", files={"AGENTS.md": b"other"}

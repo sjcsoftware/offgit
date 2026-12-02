@@ -10,6 +10,7 @@ from __future__ import annotations
 import difflib
 import os
 import shutil
+import stat
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -36,7 +37,13 @@ from offgit.hashing import sha256_hex, short
 from offgit.identity import ProjectIdentity, identity_from_url, redact_url
 from offgit.local_state import FileBase, LocalStore, State, utcnow
 from offgit.output import Report
-from offgit.paths import Root, check_collisions, make_temp_name, normalize_user_path
+from offgit.paths import (
+    Root,
+    check_collisions,
+    make_temp_name,
+    normalize_user_path,
+    validate_rel_path,
+)
 from offgit.protocol import (
     DEFAULT_LIMITS,
     HARD_LIMITS,
@@ -723,11 +730,67 @@ def _handle_unregistered(state: State, plan: Plan, report: Report) -> None:
 # commands
 
 
-def cmd_init(ctx: Context, files: list[str]) -> Report:
+def _expand_dirs(ctx: Context, dirs: list[str], report: Report) -> list[str]:
+    """Every regular file Git ignores (and does not track) under each directory."""
+    root = ctx.worktree.root
+    found: list[str] = []
+    for arg in dirs:
+        d = arg
+        while d.startswith("./"):
+            d = d[2:]
+        d = d.rstrip("/")
+        if d == ".":
+            d = ""
+        if d:
+            validate_rel_path(d)
+        label = f"{d}/" if d else "."
+        try:
+            st = os.lstat(os.path.join(root, d))
+        except FileNotFoundError:
+            raise UsageError(f"{label} does not exist", code="dir_missing") from None
+        if not stat.S_ISDIR(st.st_mode):
+            raise UsageError(
+                f"{arg} is not a directory",
+                code="not_a_directory",
+                hint="Register single files with -f FILE",
+            )
+        count = 0
+        for p in gitrepo.ignored_untracked_under(root, d):
+            if p.endswith("/"):
+                report.add(p, "skipped: nested Git repository", "warn")
+                continue
+            validate_rel_path(p)
+            try:
+                mode = os.lstat(os.path.join(root, p)).st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(mode):
+                report.add(p, "skipped: not a regular file", "warn")
+                continue
+            found.append(p)
+            count += 1
+        if not count:
+            raise UsageError(
+                f"{label} contains no files that Git ignores",
+                code="no_ignored_files",
+                hint=gitrepo.ignore_hint(label) if d else None,
+            )
+    return found
+
+
+def cmd_init(ctx: Context, files: list[str], dirs: list[str] | None = None) -> Report:
     report = ctx.report("init")
-    if not files:
-        raise UsageError("init needs at least one file: offgit init -f FILE...", code="no_files")
+    if not files and not dirs:
+        raise UsageError(
+            "init needs at least one file or directory: offgit init -f FILE... | -r DIR...",
+            code="no_files",
+        )
     paths = [normalize_user_path(f) for f in files]
+    explicit = set(paths)
+    for p in _expand_dirs(ctx, dirs or [], report):
+        if p not in explicit:
+            explicit.add(p)
+            paths.append(p)
     check_collisions(paths)
     with ctx.local.lock():
         state = ctx.local.load()
@@ -759,10 +822,15 @@ def cmd_init(ctx: Context, files: list[str]) -> Report:
                 code="project_exists",
                 hint="Use 'offgit pull' to fetch the registered files, or 'offgit add FILE...' to register more",
             )
+        if len(paths) > view.limits["max_paths"]:
+            raise UsageError(
+                f"Selected {len(paths)} files; the server allows at most {view.limits['max_paths']} per project",
+                code="limit_exceeded",
+            )
         obs = observe(ctx, paths, max_bytes=view.limits["max_file_bytes"])
         _require_local_files(obs, paths)
         total = sum(obs[p].size or 0 for p in paths)
-        if len(paths) > view.limits["max_paths"] or total > view.limits["max_project_bytes"]:
+        if total > view.limits["max_project_bytes"]:
             raise UsageError(
                 "Selected files exceed the server's project limits", code="limit_exceeded"
             )

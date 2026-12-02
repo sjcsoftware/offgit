@@ -254,8 +254,18 @@ def init(
             help="File to register (ignored, untracked). Accepts several after one -f.",
         ),
     ] = None,
+    directory: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-r",
+            "--dir",
+            help="Directory whose Git-ignored, untracked files to register (recursive). "
+            "Accepts several after one -r.",
+        ),
+    ] = None,
     more: Annotated[
-        list[str] | None, typer.Argument(help="More files (after -f).", show_default=False)
+        list[str] | None,
+        typer.Argument(help="More files (after -f) or directories (after -r).", show_default=False),
     ] = None,
     json_: JsonOpt = False,
     no_color: NoColorOpt = False,
@@ -265,14 +275,22 @@ def init(
 ) -> None:
     """Register the project and upload the selected ignored files atomically."""
     g = _g(ctx, json_, no_color, verbose, quiet, remote)
-    files = list(file or []) + list(more or [])
-    if more and not file:
+    files = list(file or [])
+    dirs = list(directory or [])
+    usage = None
+    if more and not file and not directory:
+        usage = "Use: offgit init -f FILE [FILE...] or offgit init -r DIR [DIR...]"
+    elif more and file and directory:
+        usage = "Extra arguments are ambiguous with both -f and -r; repeat the flag for each one"
+    if usage:
         out = Output(json_mode=g.json, no_color=g.no_color, quiet=g.quiet, verbose=g.verbose)
-        out.emit_error(
-            "init", ConfigError("Use: offgit init -f FILE [FILE...]", code="usage_error")
-        )
+        out.emit_error("init", ConfigError(usage, code="usage_error"))
         raise typer.Exit(2)
-    _run(g, "init", lambda out: cmd_init(_context(g), files))
+    if directory:
+        dirs += list(more or [])
+    else:
+        files += list(more or [])
+    _run(g, "init", lambda out: cmd_init(_context(g), files, dirs))
 
 
 @app.command()

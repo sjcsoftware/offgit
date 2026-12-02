@@ -55,6 +55,19 @@ def test_init_repeated_flag_form(ws) -> None:  # type: ignore[no-untyped-def]
     assert "Registered 2 files" in proc.stdout
 
 
+def test_init_directories_and_files(ws) -> None:  # type: ignore[no-untyped-def]
+    for rel in ("docs/a.md", "docs/deep/b.md"):
+        (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ws / rel).write_text(rel)
+    proc = run_offgit(ws, "init", "-f", "AGENTS.md", "PLAN.md", "--dir", "docs")
+    assert proc.returncode == 2
+    assert "ambiguous" in proc.stderr
+    proc = run_offgit(ws, "init", "-r", "docs/", "-f", "AGENTS.md")
+    assert proc.returncode == 0, proc.stderr
+    assert "✓ docs/deep/b.md" in proc.stdout
+    assert "Registered 3 files" in proc.stdout
+
+
 def test_noop_push_output_and_json(ws) -> None:  # type: ignore[no-untyped-def]
     run_offgit(ws, "init", "-f", "AGENTS.md", "PLAN.md", "TASKS.md")
     proc = run_offgit(ws, "push")

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.5 — 2026-12-02
+
+- **`offgit init -r DIR [DIR...]`** (`--dir`) registers every file under a directory that Git
+  ignores and does not track, recursively. It combines with `-f`. Symlinks, other non-regular files
+  and nested repositories are skipped with a warning; a directory with no ignored files is an
+  error. The server's path limit is checked before any file is read.
+
 ## 0.1.4 — 2026-12-02
 
 - `offgitd` is no longer installed on client machines. The PyPI package only provides `offgit`,

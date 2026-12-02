@@ -77,6 +77,8 @@ offgitd devices              # list · revoke with: offgitd remove macbook
 # First machine: register ignored files
 cd ~/projects/myapp
 offgit init -f .env PLAN.md TASKS.md
+# or whole directories (every file Git ignores in them, recursively)
+offgit init -r notes/ -f .env
 
 # Other machines: the repo is identified by its git remote
 cd ~/Developer/myapp
@@ -92,6 +94,7 @@ offgit push
 
 | Command | Does |
 |---|---|
+| `init -f FILE…` / `init -r DIR…` | Register the project with ignored files, or every ignored file under a directory. |
 | `push` / `pull` / `sync` | Upload local changes / download server changes / both. `--dry-run` changes nothing. |
 | `status` / `diff` / `list` | Per-file state, unified diff server → local, and registered files. Read-only. |
 | `add` / `remove` | Register more files, or unregister for all devices (local files kept). |
