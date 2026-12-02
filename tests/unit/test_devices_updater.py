@@ -204,6 +204,15 @@ def test_install_method_and_argv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         "tool",
         "install",
         "--force",
+        "--refresh-package",
+        "offgit",
+        "offgit==0.2.0",
+    ]
+    assert updater.client_upgrade_argv("pipx", "0.2.0") == [
+        "/usr/bin/pipx",
+        "install",
+        "--force",
+        "--pip-args=--no-cache-dir",
         "offgit==0.2.0",
     ]
     pipx = tmp_path / ".local/share/pipx/venvs/offgit"
@@ -215,6 +224,7 @@ def test_install_method_and_argv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
         "pip",
         "install",
         "--upgrade",
+        "--no-cache-dir",
         "offgit==0.2.0",
     ]
     with pytest.raises(updater.UpdateError):

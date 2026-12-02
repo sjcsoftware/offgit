@@ -74,19 +74,21 @@ def client_install_method() -> str:
 
 
 def client_upgrade_argv(method: str, version: str) -> list[str]:
+    # The version came from PyPI's live JSON API; bypass the installers' cached index so a
+    # release published minutes ago is found.
     spec = f"offgit=={validate_version(version)}"
     if method == "uv":
         uv = shutil.which("uv")
         if not uv:
             raise UpdateError("offgit was installed with uv, but 'uv' is not on PATH")
-        return [uv, "tool", "install", "--force", spec]
+        return [uv, "tool", "install", "--force", "--refresh-package", "offgit", spec]
     if method == "pipx":
         pipx = shutil.which("pipx")
         if not pipx:
             raise UpdateError("offgit was installed with pipx, but 'pipx' is not on PATH")
-        return [pipx, "install", "--force", spec]
+        return [pipx, "install", "--force", "--pip-args=--no-cache-dir", spec]
     if method == "venv":
-        return [sys.executable, "-m", "pip", "install", "--upgrade", spec]
+        return [sys.executable, "-m", "pip", "install", "--upgrade", "--no-cache-dir", spec]
     raise UpdateError(
         "offgit is installed in a system Python; reinstall it with "
         "'uv tool install offgit' or 'pipx install offgit' to enable updates"
