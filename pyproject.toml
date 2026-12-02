@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "offgit"
-version = "0.1.0"
+version = "0.1.1"
 description = "Versioned synchronization for files Git ignores."
 readme = "README.md"
 license = "MIT"
@@ -31,7 +31,8 @@ dependencies = [
 
 [project.scripts]
 offgit = "offgit.cli:main"
-offgit-server = "offgit.server.cli:main"
+offgitd = "offgit.server.cli:main"
+offgit-server = "offgit.server.cli:main"  # alias for 0.1.0 authorized_keys lines
 
 [project.urls]
 Documentation = "https://github.com/sjcsoftware/offgit/tree/main/docs"

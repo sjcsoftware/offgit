@@ -47,7 +47,7 @@ jobs:
         run: |
           uv tool install dist/offgit-*.whl
           offgit --version
-          offgit-server --version
+          offgitd --version
       - name: Installer syntax and dry run
         run: |
           bash -n deploy/install-server.sh

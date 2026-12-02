@@ -1,5 +1,5 @@
 """Acceptance scenario (spec §12), driven only through the real ``offgit`` and
-``offgit-server`` command lines, with the client talking to a real server
+``offgitd`` command lines, with the client talking to a real server
 subprocess over a fake ``ssh`` executable."""
 
 from __future__ import annotations
@@ -87,7 +87,7 @@ def test_acceptance(make_repo, fake_ssh, server, tmp_path) -> None:  # type: ign
     assert [p.read_bytes() for p in saved] == [b"# agents (B)\n"]
     assert set(status(a).values()) == set(status(b).values()) == {"in_sync"}
 
-    # backup snapshot and restore (offline, via offgit-server admin commands)
+    # backup snapshot and restore (offline, via offgitd admin commands)
     snap = tmp_path / "snapshot"
     ok(admin(server, "verify"))
     ok(admin(server, "snapshot", "--destination", str(snap)))

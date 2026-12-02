@@ -152,7 +152,19 @@ if [[ ! -e "${DATA_DIR}/.ssh/authorized_keys" ]]; then
   run install -m 0600 -o "${SERVICE_USER}" -g "${SERVICE_USER}" /dev/null "${DATA_DIR}/.ssh/authorized_keys"
 fi
 
-# 4. Immutable, root-owned application virtualenv.
+# 4. Before upgrading an existing install, take a consistent snapshot of the store.
+old_bin=""
+for b in "${VENV}/bin/offgitd" "${VENV}/bin/offgit-server"; do
+  if [[ -x "$b" ]]; then old_bin="$b"; break; fi
+done
+if [[ -n "${old_bin}" && -e "${DATA_DIR}/store.sqlite3" ]]; then
+  snap="${DATA_DIR}/pre-upgrade/$(date -u +%Y%m%dT%H%M%SZ)"
+  run install -d -m 0700 -o "${SERVICE_USER}" -g "${SERVICE_USER}" "${DATA_DIR}/pre-upgrade"
+  run sudo -u "${SERVICE_USER}" env OFFGIT_SERVER_CONFIG="${CONF_DIR}/server.toml" \
+      "${old_bin}" snapshot --destination "${snap}"
+fi
+
+# 5. Immutable, root-owned application virtualenv; offgitd on PATH.
 run install -d -m 0755 -o root -g root "${APP_DIR}"
 if [[ ! -x "${VENV}/bin/python" ]]; then
   run python3 -m venv "${VENV}"
@@ -160,27 +172,28 @@ fi
 run "${VENV}/bin/python" -m pip install --upgrade --no-input --disable-pip-version-check "${SOURCE}"
 run chown -R root:root "${APP_DIR}"
 run chmod -R go-w "${APP_DIR}"
+run ln -sfn "${VENV}/bin/offgitd" /usr/local/bin/offgitd
 
-# 5. Server configuration (never overwritten).
+# 6. Server configuration (never overwritten).
 run install -d -m 0750 -o root -g "${SERVICE_USER}" "${CONF_DIR}"
 if [[ ! -e "${CONF_DIR}/server.toml" ]]; then
   run install -m 0640 -o root -g "${SERVICE_USER}" "${SCRIPT_DIR}/server.toml.example" "${CONF_DIR}/server.toml"
 fi
 
-# 6. Store (created once; existing stores are kept; back up before upgrades that migrate).
+# 7. Store (created once; existing stores are kept; back up before upgrades that migrate).
 if [[ ! -e "${DATA_DIR}/store.sqlite3" ]]; then
   run sudo -u "${SERVICE_USER}" env OFFGIT_SERVER_CONFIG="${CONF_DIR}/server.toml" \
-      "${VENV}/bin/offgit-server" init-store
+      "${VENV}/bin/offgitd" init-store
 else
   echo "store exists: ${DATA_DIR}/store.sqlite3 (kept)"
   if [[ "${DRY_RUN}" -eq 0 ]]; then
     sudo -u "${SERVICE_USER}" env OFFGIT_SERVER_CONFIG="${CONF_DIR}/server.toml" \
-      "${VENV}/bin/offgit-server" verify || {
+      "${VENV}/bin/offgitd" verify || {
         echo "warning: store verification failed or migration required; see docs/server-setup.md#upgrades" >&2; }
   fi
 fi
 
-# 7. systemd units (backup only; RPC needs no daemon).
+# 8. systemd units (backup only; RPC needs no daemon).
 for unit in offgit-backup.service offgit-backup.timer offgit-backup-retention.service offgit-backup-retention.timer; do
   run install -m 0644 -o root -g root "${SCRIPT_DIR}/${unit}" "${UNIT_DIR}/${unit}"
 done
@@ -191,16 +204,15 @@ fi
 
 cat <<EOF
 
-offgit-server installed: $( [[ "${DRY_RUN}" -eq 0 ]] && "${VENV}/bin/offgit-server" --version || echo "(dry run)")
+offgitd installed: $( [[ "${DRY_RUN}" -eq 0 ]] && "${VENV}/bin/offgitd" --version || echo "(dry run)")
 
-Next steps (see docs/server-setup.md):
-  1. For each client device, append ONE line to ${DATA_DIR}/.ssh/authorized_keys:
-       restrict,command="${VENV}/bin/offgit-server rpc" ssh-ed25519 AAAA... device-offgit
-  2. Verify the SSH host key fingerprint on this machine's console:
-       ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-  3. On each client: offgit configure --host <tailscale-name> --user ${SERVICE_USER} --identity ~/.ssh/offgit_ed25519
-  4. Optional cloud backups: docs/backup-and-recovery.md (rclone config, backup-init, then
-       sudo systemctl enable --now offgit-backup.timer)
+Next steps:
+  1. Add each device, as your normal user (uses your existing SSH access to it):
+       offgitd add <user>@<device>
+  2. Check: offgitd devices    and, on the device: offgit doctor
+  3. Optional cloud backups: docs/backup-and-recovery.md (rclone config, offgitd backup-init,
+       then: sudo systemctl enable --now offgit-backup.timer)
+  Later: offgitd update
 EOF
 }
 

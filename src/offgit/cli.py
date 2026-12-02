@@ -171,7 +171,7 @@ def configure(
         str | None, typer.Option("--identity", help="Path to a dedicated SSH private key.")
     ] = None,
     server_binary: Annotated[
-        str, typer.Option("--server-binary", help="Absolute path of offgit-server on the server.")
+        str, typer.Option("--server-binary", help="Absolute path of offgitd on the server.")
     ] = DEFAULT_SERVER_BINARY,
     connect_timeout: Annotated[int, typer.Option("--connect-timeout")] = DEFAULT_CONNECT_TIMEOUT,
     operation_timeout: Annotated[
@@ -232,7 +232,7 @@ def configure(
             transport = TRANSPORT_OVERRIDE or SSHTransport(server)
             rpc = RpcClient(transport, device=cfg.device_name, timeout=float(operation_timeout))
             hello = rpc.call("hello")
-            report.add("connection", f"ok: offgit-server {hello.get('server_version')}", "ok")
+            report.add("connection", f"ok: offgitd {hello.get('server_version')}", "ok")
         path = save_config(cfg)
         report.data["config"] = cfg.sanitized()
         report.summary = f"Configuration written to {path}" + (
@@ -488,6 +488,68 @@ def doctor(ctx: typer.Context, json_: JsonOpt = False, no_color: NoColorOpt = Fa
         return cmd_doctor(cfg, transport=TRANSPORT_OVERRIDE)
 
     _run(g, "doctor", run)
+
+
+@app.command()
+def update(
+    ctx: typer.Context,
+    check: Annotated[
+        bool, typer.Option("--check", help="Only report whether an update exists.")
+    ] = False,
+    version: Annotated[
+        str | None, typer.Option("--version", help="Install this exact version.")
+    ] = None,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+) -> None:
+    """Upgrade offgit to the latest release (with the tool that installed it)."""
+    g = _g(ctx, json_, no_color)
+
+    def run(out: Output) -> Report:
+        import subprocess
+
+        from offgit.errors import ConnectivityError, UsageError
+        from offgit.updater import (
+            UpdateError,
+            client_install_method,
+            client_upgrade_argv,
+            is_newer,
+            latest_version,
+            validate_version,
+        )
+
+        try:
+            target = validate_version(version) if version else latest_version()
+        except UpdateError as exc:
+            raise ConnectivityError(str(exc), code="update_check_failed") from exc
+        report = Report(command="update")
+        report.data.update({"current": __version__, "latest": target})
+        newer = is_newer(target, __version__)
+        if check or not (newer or version):
+            report.summary = (
+                f"offgit {__version__} → {target} available (run: offgit update)"
+                if newer
+                else f"offgit {__version__} is up to date"
+            )
+            report.summary_style = "warn" if newer else "ok"
+            report.data["update_available"] = newer
+            return report
+        method = client_install_method()
+        try:
+            argv = client_upgrade_argv(method, target)
+        except UpdateError as exc:
+            raise UsageError(str(exc), code="update_unsupported") from exc
+        out.debug("running: " + " ".join(argv))
+        proc = subprocess.run(argv, check=False, stdout=sys.stderr if g.json else None)
+        if proc.returncode != 0:
+            raise OffgitError(
+                f"upgrade via {method} failed (exit {proc.returncode})", code="update_failed"
+            )
+        report.data["method"] = method
+        report.summary = f"Updated offgit {__version__} → {target} (via {method})"
+        return report
+
+    _run(g, "update", run)
 
 
 def main() -> None:

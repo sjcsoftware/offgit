@@ -11,7 +11,7 @@ on the Pi", not "backed up to the cloud".
   snapshots in Google Drive through rclone's Drive backend. Old snapshots are kept by a retention
   policy rather than being overwritten. This protects against a bad Pi state being uploaded over
   the only good copy.
-- **Consistent.** `offgit-server backup` copies the live database with SQLite's online backup
+- **Consistent.** `offgitd backup` copies the live database with SQLite's online backup
   API, under a short shared maintenance lock. Pushes continue while the upload runs. The copy is
   verified (`integrity_check`, `foreign_key_check`, schema, every blob's SHA-256, manifest
   consistency) before anything is uploaded.
@@ -71,7 +71,7 @@ rclone_config = "/var/lib/offgit/.config/rclone/rclone.conf"
 Then run the explicit one-time initialization:
 
 ```sh
-sudo -u offgit -H /opt/offgit/venv/bin/offgit-server backup-init
+sudo -u offgit -H /opt/offgit/venv/bin/offgitd backup-init
 ```
 
 This generates a strong random password into `secrets/restic-password` (0600, never printed)
@@ -92,8 +92,8 @@ Without the password, the encrypted backup is unrecoverable by design.
 ### First backup and timer
 
 ```sh
-sudo -u offgit -H /opt/offgit/venv/bin/offgit-server backup
-sudo -u offgit -H /opt/offgit/venv/bin/offgit-server backup-status
+sudo -u offgit -H /opt/offgit/venv/bin/offgitd backup
+sudo -u offgit -H /opt/offgit/venv/bin/offgitd backup-status
 sudo systemctl enable --now offgit-backup.timer           # hourly, Persistent=true, ±3 min jitter
 systemctl list-timers offgit-backup.timer
 journalctl -u offgit-backup.service -n 50
@@ -108,7 +108,7 @@ status` and `offgit doctor` on clients show the sanitized backup age and result.
 Retention only deletes **cloud snapshots**. Pi revision history is never touched. Preview first:
 
 ```sh
-sudo -u offgit -H /opt/offgit/venv/bin/offgit-server backup-forget --dry-run
+sudo -u offgit -H /opt/offgit/venv/bin/offgitd backup-forget --dry-run
 ```
 
 Default policy (configurable in `[backup]`): `--keep-hourly 24 --keep-daily 14 --keep-weekly 8
@@ -142,10 +142,10 @@ sudo -u offgit -H --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD_FILE,RCLONE_C
   restic restore <snapshot-id> --target /var/lib/offgit/restore-staging
 # 3. restic recreates the full path; the stage is at
 #    /var/lib/offgit/restore-staging/var/lib/offgit/backup-stage/{store.sqlite3,manifest.json}
-#    offgit-server restore can also locate it when given the staging root.
+#    offgitd restore can also locate it when given the staging root.
 sudo systemctl stop offgit-backup.timer offgit-backup-retention.timer
-sudo -u offgit -H /opt/offgit/venv/bin/offgit-server restore --from /var/lib/offgit/restore-staging --yes
-sudo -u offgit -H /opt/offgit/venv/bin/offgit-server verify
+sudo -u offgit -H /opt/offgit/venv/bin/offgitd restore --from /var/lib/offgit/restore-staging --yes
+sudo -u offgit -H /opt/offgit/venv/bin/offgitd verify
 sudo systemctl start offgit-backup.timer
 ```
 
@@ -166,7 +166,7 @@ If the machine crashes during step 4, either the old store is still in place, or
 store's consistent copy is in `pre-restore/`. To put that copy back, block RPC (temporarily
 comment out the `authorized_keys` lines or stop sshd), then run `cp pre-restore/store-<stamp>.sqlite3
 store.sqlite3.tmp && mv store.sqlite3.tmp store.sqlite3` as `offgit` with no `store.sqlite3-wal`
-or `-shm` present, then `offgit-server verify`. Restoring an older copy should also rotate the
+or `-shm` present, then `offgitd verify`. Restoring an older copy should also rotate the
 epoch, so prefer `snapshot` + `restore --from` when the store opens at all.
 
 After a restore, every client gets `server_epoch_changed` (exit 5) and must run `offgit
@@ -178,9 +178,9 @@ repositories themselves.
 ### Offline drill without the cloud
 
 ```sh
-sudo -u offgit -H /opt/offgit/venv/bin/offgit-server snapshot --destination /tmp/offgit-drill
+sudo -u offgit -H /opt/offgit/venv/bin/offgitd snapshot --destination /tmp/offgit-drill
 sudo -u offgit -H env OFFGIT_SERVER_CONFIG=/path/to/scratch-server.toml \
-  /opt/offgit/venv/bin/offgit-server restore --from /tmp/offgit-drill --yes   # scratch data_dir!
+  /opt/offgit/venv/bin/offgitd restore --from /tmp/offgit-drill --yes   # scratch data_dir!
 ```
 
 ## Optional: simple mirror mode (not implemented)

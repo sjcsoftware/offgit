@@ -12,9 +12,9 @@ UMask=0077
 Environment=HOME=/var/lib/offgit
 Environment=OFFGIT_SERVER_CONFIG=/etc/offgit/server.toml
 # Forget daily per policy; prune (slow, rewrites packs) only on Sundays; then check.
-ExecStart=/opt/offgit/venv/bin/offgit-server backup-forget
-ExecStart=/bin/sh -c 'if [ "$$(date +%%u)" = 7 ]; then exec /opt/offgit/venv/bin/offgit-server backup-forget --prune; fi'
-ExecStart=/bin/sh -c 'if [ "$$(date +%%u)" = 7 ]; then exec /opt/offgit/venv/bin/offgit-server backup-check; fi'
+ExecStart=/opt/offgit/venv/bin/offgitd backup-forget
+ExecStart=/bin/sh -c 'if [ "$$(date +%%u)" = 7 ]; then exec /opt/offgit/venv/bin/offgitd backup-forget --prune; fi'
+ExecStart=/bin/sh -c 'if [ "$$(date +%%u)" = 7 ]; then exec /opt/offgit/venv/bin/offgitd backup-check; fi'
 TimeoutStartSec=4h
 Nice=10
 NoNewPrivileges=yes

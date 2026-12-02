@@ -3,14 +3,14 @@
 offgit is two entry points from one Python distribution:
 
 - `offgit`: a short-lived client process per command, run from a Git working tree root.
-- `offgit-server`: launched by `sshd` as a forced command (`offgit-server rpc`) for every request,
+- `offgitd`: launched by `sshd` as a forced command (`offgitd rpc`) for every request,
   plus admin subcommands that an administrator runs on the server.
 
 ```
  workstation / MacBook                          Raspberry Pi (tailnet only)
  ┌──────────────────────────┐   ssh (BatchMode,   ┌──────────────────────────────┐
  │ offgit push/pull/...     │   strict host key,  │ sshd ── forced command ──►   │
- │  ├ gitrepo (git CLI)     │   no tty/forwards)  │   offgit-server rpc          │
+ │  ├ gitrepo (git CLI)     │   no tty/forwards)  │   offgitd rpc          │
  │  ├ paths (dirfd I/O)     │ ──── 1 JSON req ──► │    ├ protocol validation     │
  │  ├ reconcile (planner)   │ ◄─── 1 JSON resp ── │    ├ maintenance.lock (sh)   │
  │  └ .git/offgit/ (state,  │                     │    └ SQLite store (WAL)      │

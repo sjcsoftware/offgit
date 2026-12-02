@@ -3,5 +3,5 @@
 # One line per client device, each with its own dedicated key. 'restrict' disables
 # PTY allocation, agent/port/X11 forwarding and ~/.ssh/rc; 'command=' forces the RPC
 # server regardless of what the client asks to run.
-restrict,command="/opt/offgit/venv/bin/offgit-server rpc" ssh-ed25519 AAAA...replace-me... workstation-offgit
-restrict,command="/opt/offgit/venv/bin/offgit-server rpc" ssh-ed25519 AAAA...replace-me... macbook-offgit
+restrict,command="/opt/offgit/venv/bin/offgitd rpc" ssh-ed25519 AAAA...replace-me... workstation-offgit
+restrict,command="/opt/offgit/venv/bin/offgitd rpc" ssh-ed25519 AAAA...replace-me... macbook-offgit

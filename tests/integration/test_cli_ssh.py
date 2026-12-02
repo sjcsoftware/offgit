@@ -38,7 +38,7 @@ def test_init_multiple_values_after_one_flag(ws, fake_ssh) -> None:  # type: ign
         assert f"✓ {name}" in out and "uploaded" in out
     assert "Registered 3 files · revision 1" in out
     argv = fake_ssh.read_text().splitlines()[-1].split("\x1f")
-    assert argv[-3:] == ["--", "testpi", "/opt/offgit/venv/bin/offgit-server rpc"]
+    assert argv[-3:] == ["--", "testpi", "/opt/offgit/venv/bin/offgitd rpc"]
     assert "-l" in argv and argv[argv.index("-l") + 1] == "offgit"
     for opt in (
         "BatchMode=yes",

@@ -41,7 +41,17 @@ experience > performance.
    it refuses non-bash shells; `--version` refs are validated; `--dry-run` works without root;
    and the documented alternative is to download, read, then run it. The hardened system layout
    (dedicated user, root-owned `/opt/offgit`) is unchanged.
-9. **Server limits** are configurable only downwards from hard ceilings (16 MiB per file, 40 MiB
+9. **`offgitd add` runs from the server.** The server already has SSH access to the owner's
+   devices, so onboarding goes server → device: the device key is generated *on the device*
+   (the private key never moves), only its public key is read back, and the server's own host
+   key is pinned on the device. The admin's SSH setup is used as-is (prompts allowed). The
+   single privileged write goes through `sudo -u offgit offgitd keys add`, which re-validates
+   the key and refuses any forced command other than `… rpc`.
+10. **Self-update.** `offgit update` reinstalls through whatever installed it (uv tool, pipx,
+    venv pip) and refuses system-Python installs. `offgitd update` downloads the release's own
+    installer over HTTPS and runs it as root. The installer takes a store snapshot before
+    touching the application.
+11. **Server limits** are configurable only downwards from hard ceilings (16 MiB per file, 40 MiB
    per project, 1024 paths), so that base64 of a full project always fits the fixed 64 MiB
    message cap.
 

@@ -1,6 +1,6 @@
 """Consistent snapshots and encrypted, versioned off-site backups via restic.
 
-Flow (``offgit-server backup``):
+Flow (``offgitd backup``):
 
 1. exclusive ``backup.lock`` (no overlapping backup/forget/restore)
 2. shared ``maintenance.lock`` only while the SQLite online-backup API copies
@@ -179,7 +179,7 @@ def _check_password_file(settings: ServerSettings) -> None:
         st = pf.stat()
     except FileNotFoundError as exc:
         raise BackupError(
-            f"restic password file {pf} is missing; run 'offgit-server backup-init'"
+            f"restic password file {pf} is missing; run 'offgitd backup-init'"
         ) from exc
     if st.st_mode & 0o077:
         raise BackupError(f"restic password file {pf} must be mode 0600")
@@ -205,7 +205,7 @@ def check_repository(settings: ServerSettings, runner: Runner) -> str:
         expected = settings.repo_id_path.read_text(encoding="utf-8").strip()
     except FileNotFoundError as exc:
         raise BackupError(
-            "backup repository identity not recorded; run 'offgit-server backup-init' "
+            "backup repository identity not recorded; run 'offgitd backup-init' "
             "(or 'backup-init --adopt-existing' for an existing repository)"
         ) from exc
     actual = repository_id(settings, runner)

@@ -19,7 +19,7 @@ from typing import Any
 
 from offgit.errors import ConfigError
 
-DEFAULT_SERVER_BINARY = "/opt/offgit/venv/bin/offgit-server"
+DEFAULT_SERVER_BINARY = "/opt/offgit/venv/bin/offgitd"
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_OPERATION_TIMEOUT = 120
 
@@ -76,7 +76,7 @@ def validate_server_binary(path: str) -> str:
     if not isinstance(path, str) or not _BIN_RE.match(path) or "/../" in path + "/":
         raise ConfigError(
             f"Invalid server binary path {path!r}",
-            hint="Use an absolute path such as /opt/offgit/venv/bin/offgit-server",
+            hint="Use an absolute path such as /opt/offgit/venv/bin/offgitd",
         )
     return path
 

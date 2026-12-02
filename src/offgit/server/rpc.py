@@ -1,6 +1,6 @@
 """RPC dispatcher: one bounded JSON request on stdin, one JSON response on stdout.
 
-Launched by sshd as a forced command (``offgit-server rpc``).  It takes no
+Launched by sshd as a forced command (``offgitd rpc``).  It takes no
 arguments from the caller, never accepts paths/commands/credentials, and only
 dispatches the allowlisted operations in :mod:`offgit.protocol`.
 """
@@ -37,7 +37,7 @@ StoreFactory = Callable[[ServerSettings], Store]
 
 def _log(msg: str) -> None:
     # Diagnostics only: never file contents, never credentials.
-    print(f"offgit-server: {msg}", file=sys.stderr)
+    print(f"offgitd: {msg}", file=sys.stderr)
 
 
 def dispatch(store: Store, req: dict[str, Any], digest: str) -> dict[str, Any]:

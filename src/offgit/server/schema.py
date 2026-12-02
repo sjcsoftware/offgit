@@ -57,7 +57,7 @@ def open_store(path: Path, *, busy_timeout_ms: int = 5000) -> sqlite3.Connection
     if not path.exists():
         raise StoreError(
             "server_not_initialized",
-            "offgit store does not exist; run 'offgit-server init-store' as the offgit user",
+            "offgit store does not exist; run 'offgitd init-store' as the offgit user",
         )
     conn = connect(path, busy_timeout_ms=busy_timeout_ms)
     try:
@@ -84,7 +84,7 @@ def check_schema(conn: sqlite3.Connection) -> int:
         raise StoreError(
             "migration_required",
             f"store schema {version} needs migration to {SCHEMA_VERSION}; "
-            "run 'offgit-server migrate' (it backs up first)",
+            "run 'offgitd migrate' (it backs up first)",
         )
     meta = dict(conn.execute("SELECT key, value FROM server_meta").fetchall())
     for key in ("server_id", "server_epoch", "schema_version"):

@@ -38,7 +38,7 @@ offgit pull               # Detects `git remote -v` and auto-pulls relevant file
 | Side | Install | Platform | Requires |
 |---|---|---|---|
 | **Client** | `offgit` | macOS or Linux | Python ≥ 3.11, Git, OpenSSH |
-| **Server** | `offgit-server` | Linux (Ubuntu 24.04, arm64 / x86-64) | Python ≥ 3.11, OpenSSH server |
+| **Server** | `offgitd` | Linux (Ubuntu 24.04, arm64 / x86-64) | Python ≥ 3.11, OpenSSH server |
 
 **Client**
 
@@ -58,29 +58,32 @@ touches your firewall, Tailscale, or `sshd_config`. [Server setup](docs/server-s
 
 ## Quick Start
 
-> Server (once per client device)
+> 1) Each device: install the client
+
 ```sh
-# authorize the device's dedicated key, locked to the RPC command
-echo 'restrict,command="/opt/offgit/venv/bin/offgit-server rpc" ssh-ed25519 AAAA... laptop' \
-  | sudo tee -a /var/lib/offgit/.ssh/authorized_keys
+uv tool install offgit
 ```
 
-> Client
-```sh
-# 1) Connect Once (the host key must already be in known_hosts)
-offgit configure --host pi5 --user offgit --identity ~/.ssh/offgit_ed25519
-offgit doctor
+> 2) Server: add each device, using the SSH access you already have to it
 
-# 2) First machine: register ignored files
+```sh
+offgitd add me@macbook       # makes the device's key, authorizes it, configures offgit there
+offgitd devices              # list · revoke with: offgitd remove macbook
+```
+
+> 3) Devices: sync
+
+```sh
+# First machine: register ignored files
 cd ~/projects/myapp
 offgit init -f .env PLAN.md TASKS.md
 
-# 3) Other machines: automatically identifies repo with git remote address
+# Other machines: the repo is identified by its git remote
 cd ~/Developer/myapp
 git pull
 offgit pull
 
-# 4) Day to day
+# Day to day
 offgit status
 offgit push
 ```
@@ -108,6 +111,13 @@ Every command takes `--json`. Exit codes: `0` ok · `2` usage · `3` server unre
 | **Server** | One SQLite file. Every change is one transaction with compare-and-swap, and full history is kept. |
 | **Transport** | One JSON request per `ssh` call to a forced command. No daemon, no open port. |
 | **Local state** | Lives in `.git/offgit/`, so `git status` stays clean. |
+
+## Update
+
+```sh
+offgit update      # client
+offgitd update     # server (snapshots the store first)
+```
 
 ## Backups
 
@@ -140,7 +150,7 @@ uv run ruff check . && uv run mypy && uv run pytest
 
 ```sh
 uv tool uninstall offgit          # client: your files stay where they are
-sudo rm -rf /opt/offgit           # server app: data in /var/lib/offgit is kept
+sudo rm -rf /opt/offgit /usr/local/bin/offgitd   # server app: data in /var/lib/offgit is kept
 ```
 
 MIT License

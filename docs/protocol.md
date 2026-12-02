@@ -3,7 +3,7 @@
 ## Framing
 
 - The client runs `ssh ... -- <host> "<server_binary> rpc"`. With the recommended
-  `authorized_keys` entry, `sshd` forces `offgit-server rpc` whatever the client asks for.
+  `authorized_keys` entry, `sshd` forces `offgitd rpc` whatever the client asks for.
 - The client writes **one** UTF-8 JSON document to stdin and closes it. The server reads at most
   64 MiB + 1 byte, then answers with **one** UTF-8 JSON document plus `\n` on stdout and exits.
   Diagnostics go to stderr, never file contents or credentials. The client keeps at most 64 KiB

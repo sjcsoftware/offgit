@@ -1,6 +1,6 @@
 """Shared fixtures: isolated HOME/config, real Git repos, a temp server store,
 in-process transport, and a fake ``ssh`` executable that launches the real
-``offgit-server rpc`` subprocess."""
+``offgitd rpc`` subprocess."""
 
 from __future__ import annotations
 

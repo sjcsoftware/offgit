@@ -12,7 +12,7 @@ Group=offgit
 UMask=0077
 Environment=HOME=/var/lib/offgit
 Environment=OFFGIT_SERVER_CONFIG=/etc/offgit/server.toml
-ExecStart=/opt/offgit/venv/bin/offgit-server backup
+ExecStart=/opt/offgit/venv/bin/offgitd backup
 TimeoutStartSec=2h
 Nice=10
 IOSchedulingClass=idle

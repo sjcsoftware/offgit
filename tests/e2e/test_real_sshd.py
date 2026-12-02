@@ -1,7 +1,7 @@
 """Real OpenSSH end-to-end test.
 
 Starts an unprivileged ``sshd`` on a random localhost port with a
-``restrict,command="... offgit-server rpc"`` key, then drives the real ``ssh``
+``restrict,command="... offgitd rpc"`` key, then drives the real ``ssh``
 client through offgit.  Verifies the forced command, no-PTY, no-forwarding and
 strict host-key behavior.  Skipped when ``sshd`` is not installed.
 """
@@ -43,9 +43,9 @@ def sshd(tmp_path: Path, server, monkeypatch):  # type: ignore[no-untyped-def]
         subprocess.run(
             ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / key)], check=True
         )
-    server_bin = Path(sys.executable).parent / "offgit-server"
+    server_bin = Path(sys.executable).parent / "offgitd"
     if not server_bin.exists():
-        pytest.skip("offgit-server entry point not installed in this environment")
+        pytest.skip("offgitd entry point not installed in this environment")
     (d / "authorized_keys").write_text(
         f'restrict,command="env OFFGIT_SERVER_CONFIG={server.config_path} {server_bin} rpc" '
         + (d / "clientkey.pub").read_text()
@@ -158,3 +158,87 @@ def test_real_ssh_roundtrip_and_restrictions(sshd, make_repo, tmp_path) -> None:
     p = run_offgit(a, "status", "--json", env={"KH": str(d / "empty_known_hosts")})
     assert p.returncode == 3
     assert json.loads(p.stdout)["error"]["code"] == "ssh_failed"
+
+
+def test_offgitd_add_devices_remove(sshd, make_repo, server, tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """`offgitd add` over real SSH: creates the device key, pins the host key, authorizes it,
+    configures offgit on the device; the device then syncs; `remove` revokes it."""
+    d, port, user = sshd["dir"], sshd["port"], sshd["user"]
+    venv_bin = Path(sys.executable).parent
+    # Sandboxed "device": an admin key whose session gets its own HOME, PATH and ssh wrapper,
+    # so nothing touches the real ~/.ssh.
+    dev = tmp_path / "devhome"
+    (dev / ".local" / "bin").mkdir(parents=True)
+    (dev / ".local" / "bin" / "offgit").symlink_to(venv_bin / "offgit")
+    dev_ssh = tmp_path / "dev-ssh"
+    dev_ssh.write_text(
+        '#!/bin/sh\nexec ssh -F /dev/null -o UserKnownHostsFile="$HOME/.ssh/known_hosts" "$@"\n'
+    )
+    dev_ssh.chmod(0o755)
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / "adminkey")], check=True
+    )
+    env_setup = (
+        f"export HOME={dev} PATH={dev}/.local/bin:/usr/bin:/bin OFFGIT_SSH={dev_ssh} "
+        f"OFFGIT_CONFIG={dev}/.config/offgit/config.toml GIT_CONFIG_GLOBAL=/dev/null"
+    )
+    with open(d / "authorized_keys", "a") as fh:
+        fh.write(
+            f'command="{env_setup}; eval \\"$SSH_ORIGINAL_COMMAND\\"" '
+            + (d / "adminkey.pub").read_text()
+        )
+    admin_ssh = tmp_path / "admin-ssh"
+    admin_ssh.write_text(
+        f'#!/bin/sh\nexec ssh -F /dev/null -o BatchMode=yes -o UserKnownHostsFile={d}/known_hosts -i {d}/adminkey "$@"\n'
+    )
+    admin_ssh.chmod(0o755)
+
+    def offgitd(*args: str) -> subprocess.CompletedProcess[str]:
+        env = dict(
+            os.environ, OFFGIT_SSH=str(admin_ssh), OFFGIT_SERVER_CONFIG=str(server.config_path)
+        )
+        common = ["--service-user", user, "--authorized-keys", str(d / "authorized_keys")]
+        return subprocess.run(
+            [str(venv_bin / "offgitd"), *args, *common],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+
+    add = [f"{user}@127.0.0.1", "--port", str(port), "--name", "laptop", "--server-host", "127.0.0.1",
+           "--server-port", str(port), "--host-key", str(d / "hostkey.pub")]  # fmt: skip
+    p = offgitd("add", *add)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert (
+        "key created" in p.stdout
+        and "host key pinned" in p.stdout
+        and "offgit configured" in p.stdout
+    )
+    assert (dev / ".ssh" / "offgit_ed25519").exists()
+    assert f"[127.0.0.1]:{port} ssh-ed25519" in (dev / ".ssh" / "known_hosts").read_text()
+    lines = [x for x in (d / "authorized_keys").read_text().splitlines() if "offgit:laptop" in x]
+    assert len(lines) == 1 and lines[0].startswith('restrict,command="env OFFGIT_SERVER_CONFIG=')
+    # idempotent
+    p = offgitd("add", *add)
+    assert p.returncode == 0 and "(present)" in p.stdout and "already known" in p.stdout
+    assert (d / "authorized_keys").read_text().count("offgit:laptop") == 1
+    p = offgitd("devices", "--json")
+    assert "laptop" in [x["name"] for x in json.loads(p.stdout)]  # plus the fixture's own key
+
+    # the device now syncs through the key offgitd added (its own HOME, config, known_hosts)
+    repo = make_repo("devrepo", files={"AGENTS.md": b"from the device\n"})
+    dev_env = {
+        "HOME": str(dev),
+        "OFFGIT_SSH": str(dev_ssh),
+        "OFFGIT_CONFIG": f"{dev}/.config/offgit/config.toml",
+    }
+    r = run_offgit(repo, "init", "-f", "AGENTS.md", env=dev_env)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+    p = offgitd("remove", "laptop")
+    assert p.returncode == 0 and "removed laptop" in p.stdout
+    assert "offgit:laptop" not in (d / "authorized_keys").read_text()
+    r = run_offgit(repo, "status", "--json", env=dev_env)
+    assert r.returncode == 3  # revoked
+    assert offgitd("remove", "laptop").returncode == 2

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.1 — 2026-12-02
+
+- **`offgitd`** is the server command (`offgit-server` remains as an alias, so existing
+  `authorized_keys` lines keep working). The installer links it into `/usr/local/bin`.
+- **`offgitd add [USER@]HOST`** onboards a device using your existing SSH access to it. It creates
+  the device key, pins the server host key on the device, authorizes the key
+  (`restrict,command=…`), and runs `offgit configure` there. **`offgitd devices`** lists devices,
+  **`offgitd remove NAME`** revokes one.
+- **`offgit update`** (via uv tool, pipx or the venv's pip) and **`offgitd update`** (re-runs the
+  release installer) upgrade in place.
+- Store admin commands re-run themselves as the `offgit` user, so `sudo -u offgit` is no
+  longer needed.
+- The installer snapshots the store before upgrading.
+- Fix: `offgitd restore` finds backup stages in deep `restic restore` hierarchies (macOS,
+  custom data dirs).
+
 ## 0.1.0 — 2026-12-02
 
 First release.

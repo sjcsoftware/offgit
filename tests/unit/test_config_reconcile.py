@@ -38,7 +38,7 @@ def test_host_injection_rejected(host: str) -> None:
         {"user": "a b"},
         {"port": 0},
         {"identity_file": "-i"},
-        {"server_binary": "offgit-server"},
+        {"server_binary": "offgitd"},
         {"server_binary": "/opt/x; rm -rf /"},
         {"server_binary": "/opt/../bin/sh"},
     ],

@@ -69,63 +69,68 @@ sudo python3 -m venv /opt/offgit/venv
 sudo /opt/offgit/venv/bin/pip install /path/to/offgit        # checkout or wheel
 sudo install -d -m 0750 -o root -g offgit /etc/offgit
 sudo install -m 0640 -o root -g offgit deploy/server.toml.example /etc/offgit/server.toml
-sudo -u offgit env OFFGIT_SERVER_CONFIG=/etc/offgit/server.toml /opt/offgit/venv/bin/offgit-server init-store
+sudo -u offgit env OFFGIT_SERVER_CONFIG=/etc/offgit/server.toml /opt/offgit/venv/bin/offgitd init-store
 ```
 
-## 3. Authorize client keys (one per device)
+## 3. Add devices: `offgitd add`
 
-On each client, create a dedicated key:
+Install the client on the device first (`uv tool install offgit`). Then, on the server, as **your
+normal admin user** (not root, and not `offgit`):
+
+```sh
+offgitd add me@macbook                 # or a ~/.ssh/config alias:  offgitd add macbook
+offgitd add me@workstation --name ws   # pick the device name (default: its host name)
+offgitd devices                        # list
+offgitd remove ws                      # revoke (files and server history are untouched)
+```
+
+`offgitd add` uses your existing SSH access to the device (`~/.ssh/config`, keys, agent,
+known_hosts; it prompts if your SSH setup does). Over that connection it:
+
+1. creates `~/.ssh/offgit_ed25519` on the device if missing. The private key never leaves the
+   device; only the public key is read back.
+2. pins this server's host key (`/etc/ssh/ssh_host_ed25519_key.pub`) in the device's
+   `known_hosts`, under the name the device will use (`--server-host`, default: this machine's
+   hostname, which resolves through Tailscale MagicDNS; add `--server-port` for a non-22 sshd).
+   If the device already has a *different* key of the same type for that name, it changes
+   nothing and warns you.
+3. adds `restrict,command="/opt/offgit/venv/bin/offgitd rpc" <key> offgit:<name>` to
+   `/var/lib/offgit/.ssh/authorized_keys`. It uses `sudo -u offgit` for that one write, so you
+   may be asked for your sudo password. Re-running is a no-op.
+4. runs `offgit configure` on the device, which also verifies the connection. If offgit isn't
+   installed there yet, it prints the exact command to run on the device instead.
+
+`restrict` disables PTY allocation, agent, port and X11 forwarding, and `~/.ssh/rc`. `command=`
+forces the RPC server regardless of the command the client sends. Never give the `offgit` user
+sudo, and never reuse your admin key for offgit.
+
+## 4. Manual alternative (no SSH access from server to device)
+
+On the device:
 
 ```sh
 ssh-keygen -t ed25519 -f ~/.ssh/offgit_ed25519 -C "$(hostname -s)-offgit"
 cat ~/.ssh/offgit_ed25519.pub
 ```
 
-On the Pi, append one line per device:
+On the server, append `restrict,command="/opt/offgit/venv/bin/offgitd rpc" <that public key>` to
+`/var/lib/offgit/.ssh/authorized_keys` (`sudoedit`; keep it `offgit:offgit`, mode 0600).
 
-```sh
-sudoedit /var/lib/offgit/.ssh/authorized_keys
-```
-
-```
-restrict,command="/opt/offgit/venv/bin/offgit-server rpc" ssh-ed25519 AAAA... workstation-offgit
-restrict,command="/opt/offgit/venv/bin/offgit-server rpc" ssh-ed25519 AAAA... macbook-offgit
-```
-
-`restrict` disables PTY allocation, agent, port and X11 forwarding, and `~/.ssh/rc`. `command=`
-forces the RPC server regardless of the command the client sends. Keep ownership `offgit:offgit`
-and modes `0700` (`.ssh`) / `0600` (`authorized_keys`). To revoke a device, delete its line.
-
-Never reuse your admin key for offgit, and never give the `offgit` user sudo. Admin tasks run from
-your admin login with `sudo -u offgit ...`.
-
-## 4. Pin the host key on each client
-
-On the Pi's console, or through another channel you already trust:
-
-```sh
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
-```
-
-On the client, fetch the key and compare the fingerprint before trusting it:
+Pin the host key on the device. Compare fingerprints with the server's console first
+(`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`):
 
 ```sh
 ssh-keyscan -t ed25519 pi5 > /tmp/pi5.key && ssh-keygen -lf /tmp/pi5.key
-# only if the fingerprint matches what the console showed:
-cat /tmp/pi5.key >> ~/.ssh/known_hosts
+cat /tmp/pi5.key >> ~/.ssh/known_hosts      # only if the fingerprints match
+offgit configure --host pi5 --user offgit --identity ~/.ssh/offgit_ed25519
 ```
 
 offgit always uses `StrictHostKeyChecking=yes` and `BatchMode=yes`. An unknown or changed host
 key is a hard failure (exit 3), never a prompt.
 
-## 5. Configure clients and verify enforcement
+## 5. Verify enforcement
 
-```sh
-offgit configure --host pi5 --user offgit --identity ~/.ssh/offgit_ed25519
-offgit doctor
-```
-
-Verify the forced command really applies. Both of these must fail to give you a shell:
+On the device, run `offgit doctor`, then verify the forced command really applies. Both of these must fail to give you a shell:
 
 ```sh
 ssh -i ~/.ssh/offgit_ed25519 offgit@pi5 id </dev/null     # prints an offgit JSON error, not uid=
@@ -143,23 +148,28 @@ configuration.
 ## Upgrades
 
 ```sh
-sudo -u offgit /opt/offgit/venv/bin/offgit-server snapshot --destination /var/lib/offgit/pre-upgrade-$(date +%F)
-curl -fsSL https://raw.githubusercontent.com/sjcsoftware/offgit/main/deploy/install-server.sh | sudo bash
-sudo -u offgit /opt/offgit/venv/bin/offgit-server verify
+offgitd update            # latest release; --check to only look, --version X.Y.Z to pin
 ```
 
+`offgitd update` re-runs the release's installer as root: it snapshots the store into
+`/var/lib/offgit/pre-upgrade/`, upgrades `/opt/offgit/venv`, refreshes the systemd units, and
+verifies the store. Clients upgrade themselves with `offgit update`.
+
 If a new release changes the store schema, RPC answers `migration_required` until you run
-`sudo -u offgit /opt/offgit/venv/bin/offgit-server migrate --yes`, which takes its own consistent
-pre-migration copy. Clients and servers negotiate the protocol version, and a mismatch fails
-clearly (`unsupported_version`). Upgrade the server first, then clients.
+`offgitd migrate --yes`, which takes its own consistent pre-migration copy. Clients and servers
+negotiate the protocol version, and a mismatch fails clearly (`unsupported_version`). Upgrade
+the server first, then clients.
 
 ## Admin commands
 
+Store commands re-run themselves as the `offgit` user through `sudo`, so plain `offgitd ...`
+works from your admin account. The installer links `offgitd` into `/usr/local/bin`.
+
 ```sh
-sudo -u offgit /opt/offgit/venv/bin/offgit-server info          # paths, identity, usage, backup health
-sudo -u offgit /opt/offgit/venv/bin/offgit-server verify        # integrity, FKs, blob digests, manifests
-sudo -u offgit /opt/offgit/venv/bin/offgit-server projects
-sudo -u offgit /opt/offgit/venv/bin/offgit-server export --project github.com/o/r --destination /tmp/o-r-export
+offgitd info          # paths, identity, usage, backup health
+offgitd verify        # integrity, FKs, blob digests, manifests
+offgitd projects
+offgitd export --project github.com/o/r --destination /tmp/o-r-export
 ```
 
 `export` writes `manifest.json` plus `files/<path>` into a new empty directory, from one
@@ -175,13 +185,14 @@ identities automatically. To move documents to the new identity in v1:
    revision 1 with the current content.
 2. Other clones: after `git remote set-url origin <new>`, offgit reports `remote_changed`. Move
    `.git/offgit/` aside and run `offgit pull`; differing local files become explicit conflicts.
-3. The old project and its full history remain on the server (`offgit-server export --project
+3. The old project and its full history remain on the server (`offgitd export --project
    <old identity>`).
 
 ## Pending manual smoke test (real Pi)
 
 - [ ] the curl one-liner on the Pi completes; re-running changes nothing
-- [ ] `id offgit` shows no sudo/admin groups; `sudo -u offgit offgit-server verify` OK
+- [ ] `id offgit` shows no sudo/admin groups; `offgitd verify` OK
+- [ ] `offgitd add <you>@<device>` from the admin account; re-run is a no-op; `offgitd devices`
 - [ ] the forced-command checks in step 5 behave as described over the tailnet
 - [ ] `offgit doctor` from the workstation and from the MacBook
 - [ ] `init` on the workstation, `pull` on the MacBook, edit and `push` both ways

@@ -23,7 +23,7 @@
 | Malicious or corrupted server response | Strict JSON (duplicate keys, unknown fields, types), size caps, canonical base64, SHA-256 + size verified before any write, manifest paths re-validated on the client |
 | Malicious client request | Same validation server-side, fixed operation allowlist, parameterized SQL, no caller-supplied filesystem paths, commands or credentials, and no filenames derived from request paths |
 | Shell injection | `ssh` and `git` run with argv lists; the remote command is a fixed string; host, user, port, identity and binary path are validated (no leading `-`, restricted charset) |
-| Arbitrary command execution via the RPC key | `restrict,command="... offgit-server rpc"`: verified that a requested `id` does not run, PTY is refused, and port forwarding is "administratively prohibited" (`tests/e2e/test_real_sshd.py`) |
+| Arbitrary command execution via the RPC key | `restrict,command="... offgitd rpc"`: verified that a requested `id` does not run, PTY is refused, and port forwarding is "administratively prohibited" (`tests/e2e/test_real_sshd.py`) |
 | MITM / impostor server | `StrictHostKeyChecking=yes`, `BatchMode=yes`; the host key is enrolled out-of-band after a fingerprint check |
 | Credential leakage | Remote URL userinfo is stripped before storing or printing; the client config holds no secrets; restic gets its password via a 0600 file, never in argv or env values; restic/rclone stderr is redacted and truncated; file contents never appear in logs (only `diff` prints content, on request) |
 | Lost updates / races between devices | Server-side CAS on the project revision inside `BEGIN IMMEDIATE`, per-path expected hashes, bounded re-planning, idempotency keys |
