@@ -259,3 +259,19 @@ def test_offgit_update_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(updater, "client_install_method", lambda: "system")
     r = runner.invoke(app, ["update", "--json"])
     assert r.exit_code == 2 and _json.loads(r.stdout)["error"]["code"] == "update_unsupported"
+
+
+def test_can_write_directly_with_unreadable_service_home(tmp_path: Path) -> None:
+    """Regression (0.1.1): an admin can't even stat() the offgit user's 0700 ~/.ssh."""
+    from offgit.server.devices import can_write_directly
+
+    if os.geteuid() == 0:
+        pytest.skip("root can always stat")
+    ssh = tmp_path / "offgit-home" / ".ssh"
+    ssh.mkdir(parents=True)
+    (ssh / "authorized_keys").write_text("")
+    ssh.parent.chmod(0o000)
+    try:
+        assert can_write_directly(ssh / "authorized_keys", "no-such-offgit-user") is False
+    finally:
+        ssh.parent.chmod(0o700)

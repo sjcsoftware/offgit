@@ -300,8 +300,13 @@ def can_write_directly(path: Path, user: str) -> bool:
     pw = service_account(user)
     if pw is not None and os.geteuid() == pw.pw_uid:
         return True
-    target = path if path.exists() else path.parent
-    return os.access(target, os.W_OK)
+    # The service user's ~/.ssh is 0700, so for an admin even stat() fails: that means
+    # "not directly writable" (use sudo), not an error.
+    try:
+        target = path if path.exists() else path.parent
+        return os.access(target, os.W_OK) and os.access(target.parent, os.X_OK)
+    except PermissionError:
+        return False
 
 
 def run_keys_op(

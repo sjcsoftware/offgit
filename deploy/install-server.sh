@@ -173,6 +173,10 @@ run "${VENV}/bin/python" -m pip install --upgrade --no-input --disable-pip-versi
 run chown -R root:root "${APP_DIR}"
 run chmod -R go-w "${APP_DIR}"
 run ln -sfn "${VENV}/bin/offgitd" /usr/local/bin/offgitd
+# 0.1.0 named the server "offgit-server"; keep that name only if authorized_keys still uses it.
+if grep -qs "offgit-server rpc" "${DATA_DIR}/.ssh/authorized_keys"; then
+  run ln -sfn offgitd "${VENV}/bin/offgit-server"
+fi
 
 # 6. Server configuration (never overwritten).
 run install -d -m 0750 -o root -g "${SERVICE_USER}" "${CONF_DIR}"

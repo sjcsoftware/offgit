@@ -4,7 +4,7 @@ Store administration commands always run as the ``offgit`` service user: when an
 administrator runs them from their own account (or as root), ``offgitd``
 re-executes itself through ``sudo -u offgit``.  None of this is reachable through
 the restricted RPC key, which can only run ``offgitd rpc``.
-(``offgit-server`` is kept as an alias of ``offgitd`` for older authorized_keys lines.)
+(The installer keeps an ``offgit-server`` link only where old authorized_keys lines use it.)
 """
 
 from __future__ import annotations
@@ -474,7 +474,7 @@ def add(
             host_key_file=host_key,
             configure=not no_configure,
         )
-    except DeviceError as exc:
+    except (DeviceError, OSError) as exc:
         _fail(str(exc), 2)
     if json_out:
         _emit(res.to_dict(), True, "")
@@ -511,7 +511,7 @@ def _keys_path(service_user: str, authorized_keys: Path | None) -> Path:
 
     try:
         return authorized_keys or default_authorized_keys(service_user)
-    except DeviceError as exc:
+    except (DeviceError, OSError) as exc:
         _fail(str(exc), 2)
         raise  # unreachable
 
@@ -528,7 +528,7 @@ def devices(
     path = _keys_path(service_user, authorized_keys)
     try:
         items = run_keys_op("list", path, service_user, installed_binary())
-    except DeviceError as exc:
+    except (DeviceError, OSError) as exc:
         _fail(str(exc))
     human = "\n".join(
         f"{d['name']:<24} {d['keytype']:<12} {d['fingerprint']}"
@@ -551,7 +551,7 @@ def remove(
     try:
         validate_label(name)
         n = run_keys_op("remove", path, service_user, installed_binary(), label=name)
-    except DeviceError as exc:
+    except (DeviceError, OSError) as exc:
         _fail(str(exc), 2)
     if not n:
         _fail(f"no device named {name!r} (see: offgitd devices)", 2)
@@ -579,7 +579,7 @@ def keys_add_cmd(
             raise DeviceError("refusing an unexpected forced command")
         key = parse_public_key(sys.stdin.read(20000))
         _keys_result(keys_add(authorized_keys, key, validate_label(label), command))
-    except DeviceError as exc:
+    except (DeviceError, OSError) as exc:
         _fail(str(exc), 2)
 
 
@@ -592,7 +592,7 @@ def keys_remove_cmd(
 
     try:
         _keys_result(keys_remove(authorized_keys, validate_label(label)))
-    except DeviceError as exc:
+    except (DeviceError, OSError) as exc:
         _fail(str(exc), 2)
 
 

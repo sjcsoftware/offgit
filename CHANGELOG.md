@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.2 — 2026-12-02
+
+- Fix: `offgitd add`, `devices` and `remove` crashed with `PermissionError` when run from an
+  admin account (the `offgit` user's `~/.ssh` is private); they now use `sudo -u offgit` as
+  intended, and errors are reported without tracebacks.
+- The package no longer installs an `offgit-server` alias, so clients get only `offgit` and
+  `offgitd`. On servers, the installer keeps an `offgit-server` link only if `authorized_keys`
+  still references it.
+
 ## 0.1.1 — 2026-12-02
 
 - **`offgitd`** is the server command (`offgit-server` remains as an alias, so existing
