@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Fix: `offgit update` could fail right after a release with "no version of offgit==X.Y.Z".
+  The version check reads PyPI live, but uv, pipx and pip installed from their cached copy of
+  the package index. The installer commands now bypass that cache: `uv tool install
+  --refresh-package offgit`, `pipx install --pip-args=--no-cache-dir`, and `pip install
+  --no-cache-dir`.
+
 ## 0.1.5 — 2026-12-02
 
 - **`offgit init -r DIR [DIR...]`** (`--dir`) registers every file under a directory that Git
