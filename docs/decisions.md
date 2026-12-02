@@ -35,7 +35,13 @@ experience > performance.
    offgit could do to that file would be destructive. The local bytes are always kept.
 7. **Retention unit combines forget/prune/check.** One opt-in daily timer runs `forget`, and on
    Sundays also `--prune` and `check`. Neither timer is enabled by the installer.
-8. **Server limits** are configurable only downwards from hard ceilings (16 MiB per file, 40 MiB
+8. **Server install via `curl … | sudo bash`.** The spec said to avoid `curl | sh`. The project
+   owner chose a one-line installer anyway. Mitigations: it is fetched over HTTPS from this
+   repository only; the whole script is wrapped in `main` so a truncated download runs nothing;
+   it refuses non-bash shells; `--version` refs are validated; `--dry-run` works without root;
+   and the documented alternative is to download, read, then run it. The hardened system layout
+   (dedicated user, root-owned `/opt/offgit`) is unchanged.
+9. **Server limits** are configurable only downwards from hard ceilings (16 MiB per file, 40 MiB
    per project, 1024 paths), so that base64 of a full project always fits the fixed 64 MiB
    message cap.
 

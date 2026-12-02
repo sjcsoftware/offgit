@@ -47,8 +47,8 @@ uv tool install offgit       # or: pipx install offgit
 **Server**
 
 ```sh
-git clone https://github.com/sjcsoftware/offgit.git && cd offgit
-sudo deploy/install-server.sh          # --with-backup-tools adds restic + rclone
+curl -fsSL https://raw.githubusercontent.com/sjcsoftware/offgit/main/deploy/install-server.sh | sudo bash
+# add  -s -- --with-backup-tools  for restic + rclone,  -s -- --dry-run  to preview
 ```
 
 This creates a no-sudo `offgit` user, `/opt/offgit/venv`, and `/var/lib/offgit`. It never

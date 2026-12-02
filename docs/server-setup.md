@@ -31,10 +31,17 @@ Then confirm the restriction actually holds (step 5).
 ## 2. Install
 
 ```sh
-git clone https://github.com/sjcsoftware/offgit.git && cd offgit
-sudo deploy/install-server.sh --dry-run
-sudo deploy/install-server.sh                       # --with-backup-tools adds restic + rclone
+URL=https://raw.githubusercontent.com/sjcsoftware/offgit/main/deploy/install-server.sh
+curl -fsSL "$URL" | bash -s -- --dry-run                  # preview (no root needed)
+curl -fsSL "$URL" | sudo bash                             # install
+curl -fsSL "$URL" | sudo bash -s -- --with-backup-tools   # + restic and rclone
+curl -fsSL "$URL" | sudo bash -s -- --version v0.1.0      # pin a release tag or branch
 ```
+
+Piped from curl, the script downloads the offgit source for the latest release (or `main` while
+there is none) from `github.com/sjcsoftware/offgit` into a temporary directory, and removes it
+afterwards. To read the script before running it, `curl -fsSL "$URL" -o install-server.sh`, then
+`sudo bash install-server.sh`. From a checkout, `sudo deploy/install-server.sh` installs that checkout.
 
 What it does (idempotent; re-run it for upgrades):
 
@@ -136,9 +143,8 @@ configuration.
 ## Upgrades
 
 ```sh
-cd offgit && git pull
 sudo -u offgit /opt/offgit/venv/bin/offgit-server snapshot --destination /var/lib/offgit/pre-upgrade-$(date +%F)
-sudo deploy/install-server.sh
+curl -fsSL https://raw.githubusercontent.com/sjcsoftware/offgit/main/deploy/install-server.sh | sudo bash
 sudo -u offgit /opt/offgit/venv/bin/offgit-server verify
 ```
 
@@ -174,7 +180,7 @@ identities automatically. To move documents to the new identity in v1:
 
 ## Pending manual smoke test (real Pi)
 
-- [ ] `sudo deploy/install-server.sh` on the Pi completes; re-running changes nothing
+- [ ] the curl one-liner on the Pi completes; re-running changes nothing
 - [ ] `id offgit` shows no sudo/admin groups; `sudo -u offgit offgit-server verify` OK
 - [ ] the forced-command checks in step 5 behave as described over the tailnet
 - [ ] `offgit doctor` from the workstation and from the MacBook

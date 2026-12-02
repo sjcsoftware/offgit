@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # offgit server installer for Ubuntu 24.04 (arm64 / x86-64), e.g. a Raspberry Pi 5.
 #
-# Idempotent: safe to re-run for upgrades. It never edits firewalls, Tailscale,
-# sshd_config, or existing authorized_keys entries, never pipes curl into a shell,
-# never deletes data, and never enables cloud backups on its own.
+#   curl -fsSL https://raw.githubusercontent.com/sjcsoftware/offgit/main/deploy/install-server.sh | sudo bash
+#   curl -fsSL ... | sudo bash -s -- --with-backup-tools --version v0.1.0
 #
-# Usage (as an admin with sudo, from a checkout or unpacked sdist of offgit):
-#   sudo deploy/install-server.sh [--source PATH] [--with-backup-tools] [--enable-backup-timer]
-#                                [--dry-run]
+# Piped from curl, it downloads the offgit source from github.com/sjcsoftware/offgit (the
+# latest release, or main if there is none yet; override with --version REF). Run from a
+# checkout (sudo deploy/install-server.sh), it installs that checkout.
+#
+# Idempotent: safe to re-run for upgrades. It never edits firewalls, Tailscale,
+# sshd_config, or existing authorized_keys entries, never deletes data, and never
+# enables cloud backups on its own.
+if [ -z "${BASH_VERSION:-}" ]; then
+  echo "error: run this installer with bash (curl ... | sudo bash)" >&2
+  exit 1
+fi
 set -euo pipefail
 
+REPO="sjcsoftware/offgit"
 SERVICE_USER="offgit"
 APP_DIR="/opt/offgit"
 VENV="${APP_DIR}/venv"
@@ -17,16 +25,52 @@ DATA_DIR="/var/lib/offgit"
 CONF_DIR="/etc/offgit"
 UNIT_DIR="/etc/systemd/system"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SOURCE="$(cd "${SCRIPT_DIR}/.." && pwd)"
+usage() {
+  cat <<'USAGE'
+usage: install-server.sh [--version REF] [--source PATH] [--with-backup-tools]
+                         [--enable-backup-timer] [--dry-run]
+
+  --version REF          git tag or branch to download (default: latest release, else main)
+  --source PATH          install from a local checkout/sdist directory or .whl instead
+  --with-backup-tools    also apt-install restic and rclone
+  --enable-backup-timer  enable the hourly backup timer (configure backups first)
+  --dry-run              print what would be done; change nothing
+USAGE
+  exit "${1:-0}"
+}
+
+fetch_source() {
+  # Download and unpack the repository at a ref into a private temp dir.
+  local ref="$1" tmp
+  if [[ -z "${ref}" ]]; then
+    ref="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
+      | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    ref="${ref:-main}"
+  fi
+  if [[ ! "${ref}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+    echo "error: invalid --version ${ref}" >&2
+    exit 2
+  fi
+  tmp="$(mktemp -d)"
+  TMP_DIR="${tmp}"
+  trap 'rm -rf -- "${TMP_DIR}"' EXIT
+  echo "downloading ${REPO}@${ref}"
+  curl -fsSL "https://codeload.github.com/${REPO}/tar.gz/${ref}" | tar -xz -C "${tmp}"
+  SOURCE="$(find "${tmp}" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  SCRIPT_DIR="${SOURCE}/deploy"
+}
+
+main() {
 WITH_BACKUP_TOOLS=0
 ENABLE_TIMER=0
 DRY_RUN=0
-
-usage() { sed -n '2,12p' "$0"; exit "${1:-0}"; }
+VERSION=""
+SOURCE=""
+SCRIPT_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --version) VERSION="$2"; shift 2 ;;
     --source) SOURCE="$2"; shift 2 ;;
     --with-backup-tools) WITH_BACKUP_TOOLS=1; shift ;;
     --enable-backup-timer) ENABLE_TIMER=1; shift ;;
@@ -44,6 +88,27 @@ run() {
 if [[ "${DRY_RUN}" -eq 0 && "$(id -u)" -ne 0 ]]; then
   echo "error: run with sudo (root is needed to create the service user and /opt, /etc, /var/lib paths)" >&2
   exit 1
+fi
+
+# Local checkout (script run from deploy/) or piped from curl (download the repo).
+local_dir=""
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+  local_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+if [[ -z "${SOURCE}" && -z "${VERSION}" && -n "${local_dir}" && -f "${local_dir}/server.toml.example" ]]; then
+  SCRIPT_DIR="${local_dir}"
+  SOURCE="$(cd "${SCRIPT_DIR}/.." && pwd)"
+elif [[ -n "${SOURCE}" ]]; then
+  if [[ -n "${local_dir}" && -f "${local_dir}/server.toml.example" ]]; then
+    SCRIPT_DIR="${local_dir}"
+  else
+    user_source="${SOURCE}"
+    fetch_source "${VERSION}"   # only for the deploy/ files (units, config template)
+    SOURCE="${user_source}"
+  fi
+else
+  command -v curl >/dev/null || { echo "error: curl is required" >&2; exit 1; }
+  fetch_source "${VERSION}"
 fi
 
 if [[ ! -f "${SOURCE}/pyproject.toml" && ! "${SOURCE}" =~ \.whl$ ]]; then
@@ -137,3 +202,6 @@ Next steps (see docs/server-setup.md):
   4. Optional cloud backups: docs/backup-and-recovery.md (rclone config, backup-init, then
        sudo systemctl enable --now offgit-backup.timer)
 EOF
+}
+
+main "$@"
