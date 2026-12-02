@@ -51,6 +51,7 @@ def health_summary(path: Path) -> dict[str, Any]:
         "last_success_at": data.get("last_success_at"),
         "last_attempt_at": data.get("last_attempt_at"),
         "last_success_age_seconds": age,
+        "skipped_large_files": int((data.get("skipped_large") or {}).get("count", 0)),
     }
 
 

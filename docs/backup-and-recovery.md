@@ -11,14 +11,27 @@ on the Pi", not "backed up to the cloud".
   snapshots in Google Drive through rclone's Drive backend. Old snapshots are kept by a retention
   policy rather than being overwritten. This protects against a bad Pi state being uploaded over
   the only good copy.
-- **Consistent.** `offgitd backup` copies the live database with SQLite's online backup
-  API, under a short shared maintenance lock. Pushes continue while the upload runs. The copy is
-  verified (`integrity_check`, `foreign_key_check`, schema, every blob's SHA-256, manifest
-  consistency) before anything is uploaded.
-- **Complete.** The backup is the whole database (all projects, full history, server identity),
-  plus `manifest.json` (schema, server id and epoch, capture time, revision summary, database
-  digest). The stage contains no credentials. The health file, password and rclone config stay
-  local.
+- **Consistent.** `offgitd backup` copies the live database with SQLite's online backup API,
+  under short shared maintenance and blob locks. It also hard-links the snapshot's file contents
+  (`blobs/<aa>/<sha256>`, immutable) into the stage, which costs no space. Pushes continue while
+  the upload runs. Before anything is uploaded, the copy is verified: `integrity_check`,
+  `foreign_key_check`, schema, every blob file present with the right size, and manifest
+  consistency.
+- **Complete.** The backup holds the whole database (all projects, full history, server
+  identity), every stored file version still kept, and `manifest.json` (schema, server id and
+  epoch, capture time, revision summary, database digest, skipped files). The stage contains no
+  credentials. The health file, password and rclone config stay local.
+- **Large files the cloud refuses.** restic splits files into small packs, so a provider's
+  per-file size limit does not apply; a full quota or a timeout still can.
+  - When the restic upload fails and the snapshot contains files over 1 GiB, offgit backs up
+    everything else instead. The skipped versions are listed in `manifest.json` and the backup
+    still counts as successful.
+  - `offgitd backup-status` reports `skipped_large` (`count`, `bytes`). Clients only see the
+    count, in `offgit doctor` / `offgit status`.
+  - Every later backup tries the full set again first, so the files are included once the
+    account has room (for example after upgrading the plan).
+  - Raise `[backup] timeout_seconds` (default 3600) if the first upload of very large files
+    needs longer.
 - **Honest health.** Success is recorded only after restic exits 0 *and* the reported snapshot id
   shows up in `restic snapshots`. Any nonzero exit, including restic's exit 3 (incomplete
   snapshot), is a failure and leaves the last-success record untouched.
@@ -26,8 +39,9 @@ on the Pi", not "backed up to the cloud".
   disk dies before the next successful backup, revisions since the last snapshot are lost
   (clients still hold their current working copies).
 - **Quota.** A free Google account typically has 15 GB shared across Gmail, Drive and Photos.
-  Check yours with `rclone about gdrive:`. offgit data is small, but no provider guarantees
-  future pricing or availability, so do restore drills.
+  Check yours with `rclone about gdrive:`. Small-file projects stay tiny; large data files
+  count in full (restic compresses and deduplicates them). No provider guarantees future
+  pricing or availability, so do restore drills.
 
 ## One-time setup
 
@@ -141,7 +155,7 @@ sudo -u offgit -H --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD_FILE,RCLONE_C
 sudo -u offgit -H --preserve-env=RESTIC_REPOSITORY,RESTIC_PASSWORD_FILE,RCLONE_CONFIG \
   restic restore <snapshot-id> --target /var/lib/offgit/restore-staging
 # 3. restic recreates the full path; the stage is at
-#    /var/lib/offgit/restore-staging/var/lib/offgit/backup-stage/{store.sqlite3,manifest.json}
+#    /var/lib/offgit/restore-staging/var/lib/offgit/backup-stage/{store.sqlite3,manifest.json,blobs/}
 #    offgitd restore can also locate it when given the staging root.
 sudo systemctl stop offgit-backup.timer offgit-backup-retention.timer
 sudo -u offgit -H /opt/offgit/venv/bin/offgitd restore --from /var/lib/offgit/restore-staging --yes
@@ -151,16 +165,31 @@ sudo systemctl start offgit-backup.timer
 
 What `restore` does:
 
-1. locates the stage and validates it: manifest format, database SHA-256 against the manifest,
-   no stray `-wal`/`-shm`, full verification, and server identity matching the manifest;
+1. locates the stage and validates it:
+   - the manifest format, and the database SHA-256 against the manifest;
+   - no stray `-wal`/`-shm`;
+   - full verification, which re-hashes every file in `blobs/`;
+   - every file present except those the manifest lists as skipped (anything else missing means
+     the restic restore was incomplete);
+   - the server identity matching the manifest;
 2. takes `backup.lock`, then `maintenance.lock` exclusively. This waits for in-flight RPCs and
    holds new ones off (they get `server_busy`);
-3. builds the candidate with SQLite's backup API, assigns a **new server epoch** (the server id is
-   kept unless you pass `--new-server-id`), clears idempotency records, and checkpoints;
+3. links (or copies, after a free-space check) the stage's files into
+   `/var/lib/offgit/blobs/`, keeping files already there. It builds the candidate with SQLite's
+   backup API and migrates it if the backup came from an older offgit. It then assigns a **new
+   server epoch** (the server id is kept unless you pass `--new-server-id`), clears idempotency
+   records, and checkpoints;
 4. makes a consistent safety copy of the current store in `/var/lib/offgit/pre-restore/`,
    checkpoints it, removes its WAL/SHM sidecars, then atomically renames the candidate into place
    and fsyncs the directory;
-5. re-opens and fully verifies the result.
+5. re-opens and verifies the result. If the backup had skipped some large files, those versions
+   are marked dropped, and paths whose *current* content is missing are unregistered in a new
+   `restore-skip` revision. The command lists them. Clients keep their local copies, and `offgit
+   add FILE` registers them again.
+
+The pre-restore safety copy is only the database. Files no longer referenced after a restore stay
+in `blobs/` until `offgitd gc` runs, which deletes them once they are 7 days old. Run it only
+when you are sure you will not go back to the safety copy.
 
 If the machine crashes during step 4, either the old store is still in place, or the previous
 store's consistent copy is in `pre-restore/`. To put that copy back, block RPC (temporarily

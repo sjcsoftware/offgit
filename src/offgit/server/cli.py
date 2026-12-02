@@ -20,6 +20,7 @@ from typing import Annotated, Any
 import typer
 
 from offgit import __version__
+from offgit.sizes import human_bytes
 
 app = typer.Typer(
     add_completion=False,
@@ -125,8 +126,10 @@ def init_store(config: ConfigOpt = None, json_out: JsonOpt = False) -> None:
     s = _settings(config)
     s.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     s.locks_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    s.blobs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    s.uploads_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
-        server_id, epoch = _init(s.store_path)
+        server_id, epoch = _init(s.store_path, s.blobs_dir)
     except StoreError as exc:
         _fail(exc.message, 2)
     _emit(
@@ -137,8 +140,14 @@ def init_store(config: ConfigOpt = None, json_out: JsonOpt = False) -> None:
 
 
 @app.command()
-def verify(config: ConfigOpt = None, json_out: JsonOpt = False) -> None:
-    """Full consistency check of the live store (integrity, FKs, blobs, manifests)."""
+def verify(
+    quick: Annotated[
+        bool, typer.Option("--quick", help="Check file sizes only; do not re-hash every file.")
+    ] = False,
+    config: ConfigOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Full consistency check of the live store (integrity, FKs, blob files, manifests)."""
     from offgit.server.locks import flock
     from offgit.server.schema import StoreError, connect, verify_connection
 
@@ -151,7 +160,7 @@ def verify(config: ConfigOpt = None, json_out: JsonOpt = False) -> None:
         ):
             conn = connect(s.store_path, busy_timeout_ms=s.busy_timeout_ms)
             try:
-                rep = verify_connection(conn)
+                rep = verify_connection(conn, s.blobs_dir, full=not quick)
             finally:
                 conn.close()
     except StoreError as exc:
@@ -188,6 +197,7 @@ def info(config: ConfigOpt = None, json_out: JsonOpt = False) -> None:
         try:
             data.update({"server_id": store.server_id, "server_epoch": store.server_epoch})
             data["usage"] = store.usage()
+            data["storage"] = store.blobs.storage()
         finally:
             store.close()
     except StoreError as exc:
@@ -305,11 +315,15 @@ def backup(config: ConfigOpt = None, json_out: JsonOpt = False) -> None:
         res = run_backup(s)
     except BackupError as exc:
         _fail(str(exc))
-    _emit(
-        res,
-        json_out,
-        f"Backup ok: snapshot {res['snapshot_id']} ({res['manifest']['projects']} projects)",
-    )
+    human = f"Backup ok: snapshot {res['snapshot_id']} ({res['manifest']['projects']} projects)"
+    skipped = res["manifest"].get("skipped_blobs") or []
+    if skipped:
+        human += (
+            f"\n{len(skipped)} large file version(s) "
+            f"({human_bytes(sum(b['size'] for b in skipped))}) were not backed up "
+            "(the backup destination refused them); they are retried on every backup"
+        )
+    _emit(res, json_out, human)
 
 
 @app.command("backup-status")
@@ -383,7 +397,12 @@ def restore(
     m = checked["manifest"]
     typer.echo(
         f"Backup stage {stage}\n  captured {m.get('captured_at')}, {m.get('projects')} projects, "
-        f"server {m.get('server_id')}",
+        f"server {m.get('server_id')}"
+        + (
+            f"\n  {len(checked['skipped'])} large file version(s) were not in this backup"
+            if checked["skipped"]
+            else ""
+        ),
         err=True,
     )
     if not yes:
@@ -397,12 +416,46 @@ def restore(
         res = restore_store(s, stage, new_server_id=new_server_id)
     except RestoreError as exc:
         _fail(str(exc))
+    human = (
+        f"Restored. New server epoch {res['server_epoch']}.\n"
+        f"Previous store copy: {res['previous_store_copy']}\n"
+        "Every client must now run 'offgit rebaseline' in each worktree."
+    )
+    if res["dropped"]:
+        human += (
+            "\nThe backup did not contain these large files; they were unregistered "
+            "(clients keep their local copies):\n"
+            + "\n".join(f"  {d['project']}: {d['path']}" for d in res["dropped"])
+        )
+    _emit(res, json_out, human)
+
+
+@app.command()
+def gc(
+    min_age_days: Annotated[
+        float,
+        typer.Option("--min-age-days", help="Keep unreferenced/partial files younger than this."),
+    ] = 7.0,
+    config: ConfigOpt = None,
+    json_out: JsonOpt = False,
+) -> None:
+    """Free space: delete dropped old versions, unreferenced files and stale partial uploads."""
+    from offgit.server.locks import LockBusy
+    from offgit.server.store import Store
+
+    s = _settings(config)
+    store = Store(s)
+    try:
+        res = store.gc(min_age_seconds=min_age_days * 86400, timeout=s.lock_timeout_seconds)
+    except LockBusy:
+        _fail("transfers are in progress; try again later")
+    finally:
+        store.close()
     _emit(
         res,
         json_out,
-        f"Restored. New server epoch {res['server_epoch']}.\n"
-        f"Previous store copy: {res['previous_store_copy']}\n"
-        "Every client must now run 'offgit rebaseline' in each worktree.",
+        f"Removed {res['pruned_files']} dropped, {res['orphan_files']} unreferenced and "
+        f"{res['temp_files']} partial file(s); freed {human_bytes(res['freed_bytes'])}",
     )
 
 

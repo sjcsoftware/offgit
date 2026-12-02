@@ -3,12 +3,18 @@
 Flow (``offgitd backup``):
 
 1. exclusive ``backup.lock`` (no overlapping backup/forget/restore)
-2. shared ``maintenance.lock`` only while the SQLite online-backup API copies
-   the live store into a private staging directory (no long write lock)
-3. verify the copy (integrity, foreign keys, schema, blob digests, manifests)
+2. shared ``maintenance.lock`` and ``blobs.lock`` only while the SQLite
+   online-backup API copies the live store into a private staging directory and
+   the snapshot's blob files are hard-linked into ``blobs/`` (no long write lock;
+   blob files are immutable, so links cost no space)
+3. verify the copy (integrity, foreign keys, schema, blob files, manifests)
 4. write ``manifest.json`` (from the same snapshot) and publish the stage
 5. ``restic backup --json`` the stage; success only when restic exits 0 and
-   the reported snapshot is listed by ``restic snapshots``
+   the reported snapshot is listed by ``restic snapshots``.  If that fails and
+   the stage holds files over ``sizes.LARGE_FILE_BYTES`` (the cloud drive may be
+   full or refuse them), the stage is rebuilt without them and backed up once
+   more.  The skipped files are listed in ``manifest.json`` and the health file
+   (``offgitd backup-status``) and are tried again on every later backup.
 6. record health atomically (outside the DB); always remove the stage
 """
 
@@ -26,7 +32,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from offgit import __version__
+from offgit import __version__, sizes
 from offgit.server.health import read_health, write_health
 from offgit.server.locks import LockBusy, flock
 from offgit.server.schema import connect, file_sha256, utcnow, verify_connection
@@ -34,6 +40,7 @@ from offgit.server.settings import ServerSettings
 
 STAGE_DB = "store.sqlite3"
 STAGE_MANIFEST = "manifest.json"
+STAGE_BLOBS = "blobs"
 BACKUP_FORMAT = "offgit-backup-v1"
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
@@ -47,8 +54,22 @@ class BackupError(Exception):
 # snapshots
 
 
-def create_snapshot(settings: ServerSettings, destination: Path) -> dict[str, Any]:
-    """Write a verified standalone copy of the store + manifest into an empty directory."""
+def _link_or_copy(src: Path, dst: Path) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o600)
+
+
+def create_snapshot(
+    settings: ServerSettings, destination: Path, *, skip_large: bool = False
+) -> dict[str, Any]:
+    """Write a verified standalone copy of the store, its blob files and a manifest.
+
+    With ``skip_large`` the files of blobs over ``sizes.LARGE_FILE_BYTES`` are left
+    out (and listed in the manifest as ``skipped_blobs``).
+    """
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(destination, 0o700)
     if any(destination.iterdir()):
@@ -56,20 +77,45 @@ def create_snapshot(settings: ServerSettings, destination: Path) -> dict[str, An
     if not settings.store_path.exists():
         raise BackupError("store does not exist")
     db_path = destination / STAGE_DB
+    blob_dir = destination / STAGE_BLOBS
+    skipped: list[dict[str, Any]] = []
     old = os.umask(0o077)
     try:
-        with flock(
-            settings.locks_dir / "maintenance.lock",
-            exclusive=False,
-            timeout=settings.lock_timeout_seconds,
+        with (
+            flock(
+                settings.locks_dir / "maintenance.lock",
+                exclusive=False,
+                timeout=settings.lock_timeout_seconds,
+            ),
+            flock(
+                settings.locks_dir / "blobs.lock",
+                exclusive=False,
+                timeout=settings.lock_timeout_seconds,
+            ),
         ):
             src = connect(settings.store_path, busy_timeout_ms=settings.busy_timeout_ms)
             dst = sqlite3.connect(str(db_path))
             try:
                 src.backup(dst, pages=256, sleep=0.005)
+                # blob files are only deleted under the exclusive blobs.lock we now block,
+                # so every live blob of the snapshot is still on disk
+                live = dst.execute(
+                    "SELECT sha256, size FROM blobs WHERE pruned_at IS NULL ORDER BY sha256"
+                ).fetchall()
             finally:
                 src.close()
                 dst.close()
+            blob_dir.mkdir(mode=0o700)
+            for sha, size in live:
+                if skip_large and size > sizes.LARGE_FILE_BYTES:
+                    skipped.append({"sha256": sha, "size": size})
+                    continue
+                target = blob_dir / sha[:2]
+                target.mkdir(mode=0o700, exist_ok=True)
+                try:
+                    _link_or_copy(settings.blobs_dir / sha[:2] / sha, target / sha)
+                except FileNotFoundError as exc:
+                    raise BackupError(f"blob file {sha[:12]} is missing from the store") from exc
     except LockBusy as exc:
         raise BackupError("store is in maintenance (restore/migrate running)") from exc
     except sqlite3.Error as exc:
@@ -80,7 +126,11 @@ def create_snapshot(settings: ServerSettings, destination: Path) -> dict[str, An
     conn = connect(db_path)
     try:
         conn.execute("PRAGMA journal_mode = DELETE")  # standalone file, no sidecars
-        report = verify_connection(conn)
+        report = verify_connection(conn, blob_dir, missing_ok=bool(skipped))
+        present = {f.name for d in blob_dir.iterdir() for f in d.iterdir()}
+        missing = [b["sha256"] for b in skipped if b["sha256"] in present]
+        if missing:
+            raise BackupError("snapshot staging is inconsistent")
         if not report.ok:
             raise BackupError("snapshot verification failed: " + "; ".join(report.problems[:5]))
         projects = conn.execute(
@@ -100,6 +150,8 @@ def create_snapshot(settings: ServerSettings, destination: Path) -> dict[str, An
         "revisions": {c: r for c, r in projects},
         "blobs": report.blobs,
         "blob_bytes": report.blob_bytes,
+        "blob_dir": STAGE_BLOBS,
+        "skipped_blobs": skipped,
         "db_file": STAGE_DB,
         "db_sha256": file_sha256(db_path),
         "db_size": db_path.stat().st_size,
@@ -287,20 +339,23 @@ def run_backup(settings: ServerSettings, *, runner: Runner = subprocess.run) -> 
             manifest = create_snapshot(settings, tmp)
             os.replace(tmp, stage)
             _fsync_dir(settings.data_dir)
-            proc = _restic(
-                settings,
-                [
-                    "backup",
-                    "--json",
-                    "--tag", settings.backup.tag,
-                    "--host", settings.backup.host_tag,
-                    str(stage),
-                ],
-                runner,
-            )  # fmt: skip
-            if proc.returncode != 0:
-                kind = "incomplete snapshot" if proc.returncode == 3 else f"exit {proc.returncode}"
-                raise BackupError(f"restic backup failed ({kind}): " + redact(proc.stderr))
+            try:
+                proc = _restic_backup(settings, stage, runner)
+            except BackupError as first:
+                if not any(
+                    b > sizes.LARGE_FILE_BYTES for b in _stage_blob_sizes(stage / STAGE_BLOBS)
+                ):
+                    raise
+                # The cloud side may refuse or run out of room for very large files:
+                # back up everything else now and try the large files again next time.
+                _cleanup_stage(settings)
+                manifest = create_snapshot(settings, tmp, skip_large=True)
+                os.replace(tmp, stage)
+                _fsync_dir(settings.data_dir)
+                try:
+                    proc = _restic_backup(settings, stage, runner)
+                except BackupError:
+                    raise first from None
             snapshot_id = _parse_snapshot_id(proc.stdout)
             if not snapshot_id:
                 raise BackupError("restic did not report a snapshot id")
@@ -327,10 +382,15 @@ def run_backup(settings: ServerSettings, *, runner: Runner = subprocess.run) -> 
             )
             write_health(settings.health_path, health)
             raise BackupError(f"backup failed: {type(exc).__name__}") from exc
+        skipped = manifest.get("skipped_blobs") or []
         health.update(
             {
                 "last_result": "ok",
                 "last_error": None,
+                "skipped_large": {
+                    "count": len(skipped),
+                    "bytes": sum(b["size"] for b in skipped),
+                },
                 "last_success_at": utcnow(),
                 "snapshot_id": snapshot_id,
                 "repository_id": repo_id,
@@ -347,6 +407,32 @@ def run_backup(settings: ServerSettings, *, runner: Runner = subprocess.run) -> 
         with contextlib.suppress(Exception):
             shutil.rmtree(tmp, ignore_errors=True)
         lock.__exit__(None, None, None)
+
+
+def _restic_backup(
+    settings: ServerSettings, stage: Path, runner: Runner
+) -> subprocess.CompletedProcess[str]:
+    proc = _restic(
+        settings,
+        [
+            "backup",
+            "--json",
+            "--tag", settings.backup.tag,
+            "--host", settings.backup.host_tag,
+            str(stage),
+        ],
+        runner,
+    )  # fmt: skip
+    if proc.returncode != 0:
+        kind = "incomplete snapshot" if proc.returncode == 3 else f"exit {proc.returncode}"
+        raise BackupError(f"restic backup failed ({kind}): " + redact(proc.stderr))
+    return proc
+
+
+def _stage_blob_sizes(blob_dir: Path) -> list[int]:
+    if not blob_dir.is_dir():
+        return []
+    return [f.stat().st_size for d in blob_dir.iterdir() for f in d.iterdir()]
 
 
 def _cleanup_stage(settings: ServerSettings) -> None:

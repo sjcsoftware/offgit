@@ -2,6 +2,7 @@ import uuid
 
 import pytest
 
+from offgit import sizes
 from offgit.errors import ProtocolError
 from offgit.hashing import sha256_hex
 from offgit.identity import project_key
@@ -22,7 +23,7 @@ PROJECT = {"canonical_remote": CANON, "id": project_key(CANON)}
 
 
 def req(op: str, **fields):  # type: ignore[no-untyped-def]
-    return {"version": 1, "request_id": str(uuid.uuid4()), "operation": op, **fields}
+    return {"version": 2, "request_id": str(uuid.uuid4()), "operation": op, **fields}
 
 
 def content(path: str, data: bytes, **extra):  # type: ignore[no-untyped-def]
@@ -121,7 +122,7 @@ def test_oversize_file_rejected_before_decode() -> None:
     "mutation",
     [
         lambda r: r.update(operation="exec"),
-        lambda r: r.update(version=2),
+        lambda r: r.update(version=3),
         lambda r: r.update(version=True),
         lambda r: r.update(extra=1),
         lambda r: r.pop("project"),
@@ -158,10 +159,26 @@ def test_digest_ignores_request_id_only() -> None:
 
 
 def test_limits_fit_message_cap() -> None:
-    # base64 of the largest permitted project plus generous JSON overhead fits the cap
-    b64 = (HARD_LIMITS["max_project_bytes"] + 2) // 3 * 4
+    # inlined bytes (base64) plus a full manifest of generous entries fit the message cap
+    b64 = (sizes.INLINE_BUDGET_BYTES + 2) // 3 * 4
     overhead = HARD_LIMITS["max_paths"] * 2048
     assert b64 + overhead < MAX_MESSAGE_BYTES
-    assert (
-        clamp_limits({"max_file_bytes": 10**12})["max_file_bytes"] == HARD_LIMITS["max_file_bytes"]
-    )
+    assert clamp_limits({"max_paths": 10**9})["max_paths"] == HARD_LIMITS["max_paths"]
+
+
+def test_v2_content_may_omit_inline_bytes_v1_may_not() -> None:
+    c = content("big.bin", b"x" * 10)
+    del c["data_b64"]
+    r = req("init", project=PROJECT, expected_server_epoch=str(uuid.uuid4()), files=[c])
+    out = validate_request(r, DEFAULT_LIMITS)
+    assert out["files"][0]["data"] is None and out["files"][0]["size"] == 10
+    with pytest.raises(ProtocolError):
+        validate_request(dict(r, version=1), DEFAULT_LIMITS)
+
+
+def test_v2_operations_unknown_to_v1() -> None:
+    r = req("blob_status", blobs=[sha256_hex(b"a")])
+    assert validate_request(r, DEFAULT_LIMITS)["blobs"] == [sha256_hex(b"a")]
+    with pytest.raises(ProtocolError) as ei:
+        validate_request(dict(r, version=1), DEFAULT_LIMITS)
+    assert ei.value.code == "unknown_operation"

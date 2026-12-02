@@ -16,15 +16,18 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import os
 import secrets
+import shutil
 import stat
 import unicodedata
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 
+from offgit import sizes
 from offgit.errors import LocalChangedError, PathError, UnsafeLocalFile
-from offgit.hashing import sha256_hex
 
 MAX_PATH_BYTES = 1024
 MAX_COMPONENT_BYTES = 255
@@ -119,7 +122,11 @@ def check_collisions(paths: Iterable[str]) -> None:
 
 @dataclass(frozen=True)
 class LocalFile:
-    """Result of inspecting one registered path on disk."""
+    """Result of inspecting one registered path on disk.
+
+    ``data`` holds the bytes only for files up to ``sizes.INLINE_FILE_BYTES``;
+    bigger files are hashed while streaming and re-read when they are uploaded.
+    """
 
     path: str
     exists: bool
@@ -127,10 +134,7 @@ class LocalFile:
     sha256: str | None = None
     mode: int | None = None
     nlink: int = 1
-
-    @property
-    def size(self) -> int | None:
-        return None if self.data is None else len(self.data)
+    size: int | None = None
 
 
 class Root:
@@ -205,7 +209,7 @@ class Root:
 
     # -- reading -----------------------------------------------------------
 
-    def inspect(self, rel: str, *, max_bytes: int, read: bool = True) -> LocalFile:
+    def inspect(self, rel: str, *, max_bytes: int | None = None, read: bool = True) -> LocalFile:
         """Return a LocalFile for ``rel``. Missing files (or parents) are ``exists=False``."""
         name = rel.rsplit("/", maxsplit=1)[-1]
         try:
@@ -214,21 +218,65 @@ class Root:
         except FileNotFoundError:
             return LocalFile(path=rel, exists=False)
 
+    @contextlib.contextmanager
+    def open_regular(self, rel: str) -> Iterator[int]:
+        """Yield a read-only fd on the regular file ``rel`` (no symlinks anywhere)."""
+        name = rel.rsplit("/", maxsplit=1)[-1]
+        with self.parent_dir(rel) as pfd:
+            try:
+                fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, dir_fd=pfd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise UnsafeLocalFile(f"{rel}: is a symlink", code="symlink") from exc
+                raise
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise UnsafeLocalFile(f"{rel}: is not a regular file", code="special_file")
+                yield fd
+            finally:
+                os.close(fd)
+
+    def link_or_copy_out(self, rel: str, dest: Path, expected_sha256: str) -> None:
+        """Preserve the current bytes of ``rel`` at ``dest`` (hard link, else a copy).
+
+        offgit replaces files by renaming a new inode into place, so a hard link
+        keeps the old content intact.  The result is verified against
+        ``expected_sha256``.
+        """
+        name = rel.rsplit("/", maxsplit=1)[-1]
+        with self.parent_dir(rel) as pfd:
+            try:
+                os.link(name, dest, src_dir_fd=pfd, follow_symlinks=False)
+            except OSError:
+                with self.open_regular(rel) as fd:
+                    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_CLOEXEC, 0o600)
+                    try:
+                        _copy_fd(fd, out)
+                        os.fsync(out)
+                    finally:
+                        os.close(out)
+        if not stat.S_ISREG(os.lstat(dest).st_mode) or hash_path(dest)[0] != expected_sha256:
+            dest.unlink()
+            raise LocalChangedError(f"{rel}: file changed while offgit was writing; not replaced")
+
     # -- writing -----------------------------------------------------------
 
     def atomic_write(
         self,
         rel: str,
-        data: bytes,
+        data: bytes | Path,
         *,
         expected_sha256: str | None,
-        max_bytes: int,
+        max_bytes: int | None = None,
         temp_name: str | None = None,
+        move: bool = False,
     ) -> str:
-        """Atomically replace ``rel`` with ``data``.
+        """Atomically replace ``rel`` with ``data`` (bytes, or the content of a file).
 
         ``expected_sha256`` is the hash the current on-disk file must still have
-        (``None`` means it must not exist).  Returns the temp name used.
+        (``None`` means it must not exist).  A file source is renamed into place
+        when ``move`` is set and it lives on the same filesystem (it is consumed),
+        otherwise copied.  Returns the temp name used.
         """
         name = rel.rsplit("/", maxsplit=1)[-1]
         temp_name = temp_name or make_temp_name(name)
@@ -240,13 +288,32 @@ class Root:
                 # keep ordinary permission bits, drop setuid/setgid/sticky
                 mode = stat.S_IMODE(current.mode) & 0o777
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
-            tfd = os.open(temp_name, flags, 0o600, dir_fd=pfd)
-            try:
+            moved = False
+            if isinstance(data, Path) and move:
                 try:
-                    view = memoryview(data)
-                    while view:
-                        n = os.write(tfd, view)
-                        view = view[n:]
+                    os.rename(data, temp_name, dst_dir_fd=pfd)
+                    moved = True
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+            try:
+                if moved:
+                    tfd = os.open(temp_name, os.O_WRONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=pfd)
+                else:
+                    tfd = os.open(temp_name, flags, 0o600, dir_fd=pfd)
+                try:
+                    if isinstance(data, Path):
+                        if not moved:
+                            sfd = os.open(data, os.O_RDONLY | _O_CLOEXEC)
+                            try:
+                                _copy_fd(sfd, tfd)
+                            finally:
+                                os.close(sfd)
+                    else:
+                        view = memoryview(data)
+                        while view:
+                            n = os.write(tfd, view)
+                            view = view[n:]
                     os.fchmod(tfd, mode)
                     os.fsync(tfd)
                 finally:
@@ -277,6 +344,25 @@ class Root:
             return False
 
 
+def _copy_fd(src: int, dst: int) -> None:
+    with (
+        os.fdopen(os.dup(src), "rb", closefd=True) as r,
+        os.fdopen(os.dup(dst), "wb", closefd=True) as w,
+    ):
+        shutil.copyfileobj(r, w, sizes.CHUNK_BYTES)
+
+
+def hash_path(path: Path) -> tuple[str, int]:
+    """SHA-256 and size of a private file (streamed)."""
+    h = hashlib.sha256()
+    n = 0
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(sizes.CHUNK_BYTES), b""):
+            h.update(chunk)
+            n += len(chunk)
+    return h.hexdigest(), n
+
+
 def make_temp_name(name: str) -> str:
     base = name[:120]
     return f".{base}{TEMP_MARKER}{secrets.token_hex(6)}"
@@ -300,7 +386,7 @@ def _check_expected(rel: str, current: LocalFile, expected: str | None) -> None:
         raise LocalChangedError(f"{rel}: file changed while offgit was writing; not replaced")
 
 
-def _read_regular(rel: str, name: str, pfd: int, *, max_bytes: int, read: bool) -> LocalFile:
+def _read_regular(rel: str, name: str, pfd: int, *, max_bytes: int | None, read: bool) -> LocalFile:
     for _attempt in range(3):
         try:
             st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
@@ -312,13 +398,15 @@ def _read_regular(rel: str, name: str, pfd: int, *, max_bytes: int, read: bool) 
             raise UnsafeLocalFile(f"{rel}: is a directory", code="not_a_file")
         if not stat.S_ISREG(st.st_mode):
             raise UnsafeLocalFile(f"{rel}: is not a regular file", code="special_file")
-        if st.st_size > max_bytes:
+        if max_bytes is not None and st.st_size > max_bytes:
             raise UnsafeLocalFile(
                 f"{rel}: {st.st_size} bytes exceeds the per-file limit of {max_bytes} bytes",
                 code="file_too_large",
             )
         if not read:
-            return LocalFile(path=rel, exists=True, mode=st.st_mode, nlink=st.st_nlink)
+            return LocalFile(
+                path=rel, exists=True, mode=st.st_mode, nlink=st.st_nlink, size=st.st_size
+            )
         try:
             fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC, dir_fd=pfd)
         except FileNotFoundError:
@@ -333,19 +421,26 @@ def _read_regular(rel: str, name: str, pfd: int, *, max_bytes: int, read: bool) 
                 before.st_mode
             ):
                 continue
-            chunks: list[bytes] = []
+            chunks: list[bytes] | None = []
+            h = hashlib.sha256()
             total = 0
+            keep = sizes.INLINE_FILE_BYTES
             while True:
-                chunk = os.read(fd, 1 << 20)
+                chunk = os.read(fd, sizes.CHUNK_BYTES)
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > max_bytes:
+                if max_bytes is not None and total > max_bytes:
                     raise UnsafeLocalFile(
                         f"{rel}: exceeds the per-file limit of {max_bytes} bytes",
                         code="file_too_large",
                     )
-                chunks.append(chunk)
+                h.update(chunk)
+                if chunks is not None:
+                    if total > keep:
+                        chunks = None  # too big to keep in memory; streamed when needed
+                    else:
+                        chunks.append(chunk)
             after = os.fstat(fd)
         finally:
             os.close(fd)
@@ -355,13 +450,13 @@ def _read_regular(rel: str, name: str, pfd: int, *, max_bytes: int, read: bool) 
             or after.st_ctime_ns != before.st_ctime_ns
         ):
             continue  # modified while reading; retry
-        data = b"".join(chunks)
         return LocalFile(
             path=rel,
             exists=True,
-            data=data,
-            sha256=sha256_hex(data),
+            data=None if chunks is None else b"".join(chunks),
+            sha256=h.hexdigest(),
             mode=before.st_mode,
             nlink=before.st_nlink,
+            size=total,
         )
     raise LocalChangedError(f"{rel}: kept changing while being read; try again")

@@ -55,6 +55,19 @@ def test_init_repeated_flag_form(ws) -> None:  # type: ignore[no-untyped-def]
     assert "Registered 2 files" in proc.stdout
 
 
+def test_init_directories_and_files(ws) -> None:  # type: ignore[no-untyped-def]
+    for rel in ("docs/a.md", "docs/deep/b.md"):
+        (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ws / rel).write_text(rel)
+    proc = run_offgit(ws, "init", "-f", "AGENTS.md", "PLAN.md", "--dir", "docs")
+    assert proc.returncode == 2
+    assert "ambiguous" in proc.stderr
+    proc = run_offgit(ws, "init", "-r", "docs/", "-f", "AGENTS.md")
+    assert proc.returncode == 0, proc.stderr
+    assert "✓ docs/deep/b.md" in proc.stdout
+    assert "Registered 3 files" in proc.stdout
+
+
 def test_noop_push_output_and_json(ws) -> None:  # type: ignore[no-untyped-def]
     run_offgit(ws, "init", "-f", "AGENTS.md", "PLAN.md", "TASKS.md")
     proc = run_offgit(ws, "push")
@@ -193,3 +206,17 @@ def test_diff_and_history_cli(ws, make_repo) -> None:  # type: ignore[no-untyped
     p = run_offgit(ws, "history")
     assert p.returncode == 0 and "init" in p.stdout
     git(ws, "status")
+
+
+def test_large_file_streams_over_ssh(ws, make_repo, server) -> None:  # type: ignore[no-untyped-def]
+    big = os.urandom(20 * 1024 * 1024)  # over the 8 MiB inline limit: blob_put / blob_get
+    (ws / "docs").mkdir()
+    (ws / "docs" / "big.bin").write_bytes(big)
+    proc = run_offgit(ws, "init", "-f", "AGENTS.md", "docs/big.bin")
+    assert proc.returncode == 0, proc.stderr
+    other = make_repo("ws2/reflop")
+    proc = run_offgit(other, "pull")
+    assert proc.returncode == 0, proc.stderr
+    assert (other / "docs" / "big.bin").read_bytes() == big
+    proc = run_offgit(other, "diff", "docs/big.bin")
+    assert proc.returncode == 0, proc.stderr

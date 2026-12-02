@@ -9,7 +9,7 @@ from typing import Any
 
 from offgit.identity import project_key
 from offgit.paths import Root
-from offgit.server.store import RpcError, Store
+from offgit.server.store import Store
 
 
 class ExportError(Exception):
@@ -35,6 +35,13 @@ def export_project(
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     if any(destination.iterdir()):
         raise ExportError(f"{destination} is not empty")
+    with store.blob_lock():
+        return _export(store, pid, canonical, destination, revision)
+
+
+def _export(
+    store: Store, pid: str, canonical: str, destination: Path, revision: int | None
+) -> dict[str, Any]:
     store.conn.execute("BEGIN")
     try:
         head = store.conn.execute("SELECT revision FROM projects WHERE id=?", (pid,)).fetchone()[0]
@@ -52,11 +59,11 @@ def export_project(
                 )
                 if not e.registered:
                     continue
-                try:
-                    data = store._blob(e.sha256)
-                except RpcError as exc:
-                    raise ExportError(f"{path}: {exc.message}") from exc
-                root.atomic_write(path, data, expected_sha256=None, max_bytes=max(len(data), 1))
+                if store._is_pruned(e.sha256):
+                    raise ExportError(f"{path}: this version was dropped by the retention policy")
+                if store.blobs.hash_file(e.sha256) != (e.sha256, e.size):
+                    raise ExportError(f"{path}: stored content does not match its digest")
+                root.atomic_write(path, store.blobs.path(e.sha256), expected_sha256=None)
     finally:
         if store.conn.in_transaction:
             store.conn.execute("COMMIT")

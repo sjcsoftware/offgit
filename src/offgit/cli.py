@@ -25,6 +25,7 @@ from offgit.client import (
     cmd_rebaseline,
     cmd_remove,
     cmd_restore,
+    cmd_retention,
     cmd_status,
     cmd_sync,
     open_context,
@@ -254,9 +255,20 @@ def init(
             help="File to register (ignored, untracked). Accepts several after one -f.",
         ),
     ] = None,
-    more: Annotated[
-        list[str] | None, typer.Argument(help="More files (after -f).", show_default=False)
+    directory: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-r",
+            "--dir",
+            help="Directory whose Git-ignored, untracked files to register (recursive). "
+            "Accepts several after one -r.",
+        ),
     ] = None,
+    more: Annotated[
+        list[str] | None,
+        typer.Argument(help="More files (after -f) or directories (after -r).", show_default=False),
+    ] = None,
+    yes: YesOpt = False,
     json_: JsonOpt = False,
     no_color: NoColorOpt = False,
     verbose: VerboseOpt = False,
@@ -265,14 +277,26 @@ def init(
 ) -> None:
     """Register the project and upload the selected ignored files atomically."""
     g = _g(ctx, json_, no_color, verbose, quiet, remote)
-    files = list(file or []) + list(more or [])
-    if more and not file:
+    files = list(file or [])
+    dirs = list(directory or [])
+    usage = None
+    if more and not file and not directory:
+        usage = "Use: offgit init -f FILE [FILE...] or offgit init -r DIR [DIR...]"
+    elif more and file and directory:
+        usage = "Extra arguments are ambiguous with both -f and -r; repeat the flag for each one"
+    if usage:
         out = Output(json_mode=g.json, no_color=g.no_color, quiet=g.quiet, verbose=g.verbose)
-        out.emit_error(
-            "init", ConfigError("Use: offgit init -f FILE [FILE...]", code="usage_error")
-        )
+        out.emit_error("init", ConfigError(usage, code="usage_error"))
         raise typer.Exit(2)
-    _run(g, "init", lambda out: cmd_init(_context(g), files))
+    if directory:
+        dirs += list(more or [])
+    else:
+        files += list(more or [])
+    _run(
+        g,
+        "init",
+        lambda out: cmd_init(_context(g), files, dirs, yes=yes, confirm=_confirm(g)),
+    )
 
 
 @app.command()
@@ -337,6 +361,7 @@ def pull(
 def sync(
     ctx: typer.Context,
     dry_run: DryRunOpt = False,
+    yes: YesOpt = False,
     json_: JsonOpt = False,
     no_color: NoColorOpt = False,
     verbose: VerboseOpt = False,
@@ -345,7 +370,11 @@ def sync(
 ) -> None:
     """Safe bidirectional sync using the same three-way planner."""
     g = _g(ctx, json_, no_color, verbose, quiet, remote)
-    _run(g, "sync", lambda out: cmd_sync(_context(g), dry_run=dry_run))
+    _run(
+        g,
+        "sync",
+        lambda out: cmd_sync(_context(g), dry_run=dry_run, yes=yes, confirm=_confirm(g)),
+    )
 
 
 @app.command()
@@ -385,6 +414,7 @@ def projects(ctx: typer.Context, json_: JsonOpt = False, no_color: NoColorOpt = 
 def add(
     ctx: typer.Context,
     files: Annotated[list[str], typer.Argument(help="Existing ignored files to register.")],
+    yes: YesOpt = False,
     json_: JsonOpt = False,
     no_color: NoColorOpt = False,
     quiet: QuietOpt = False,
@@ -392,7 +422,7 @@ def add(
 ) -> None:
     """Register more files (never overwrites an existing registration)."""
     g = _g(ctx, json_, no_color, quiet=quiet, remote=remote)
-    _run(g, "add", lambda out: cmd_add(_context(g), files))
+    _run(g, "add", lambda out: cmd_add(_context(g), files, yes=yes, confirm=_confirm(g)))
 
 
 @app.command()
@@ -458,6 +488,27 @@ def restore(
         g,
         "restore",
         lambda out: cmd_restore(_context(g), file, revision, yes=yes, confirm=_confirm(g)),
+    )
+
+
+@app.command()
+def retention(
+    ctx: typer.Context,
+    keep: Annotated[
+        int | None,
+        typer.Argument(help="Previous versions to keep of each file over 1 GiB (0 keeps none)."),
+    ] = None,
+    yes: YesOpt = False,
+    json_: JsonOpt = False,
+    no_color: NoColorOpt = False,
+    remote: RemoteOpt = None,
+) -> None:
+    """Show or set how many old versions of large files the server keeps."""
+    g = _g(ctx, json_, no_color, remote=remote)
+    _run(
+        g,
+        "retention",
+        lambda out: cmd_retention(_context(g), keep, yes=yes, confirm=_confirm(g)),
     )
 
 

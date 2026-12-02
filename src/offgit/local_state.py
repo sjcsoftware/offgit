@@ -120,6 +120,11 @@ class LocalStore:
         return self.dir / "recovery"
 
     @property
+    def staging_dir(self) -> Path:
+        """Downloads of large files land here (verified) before being moved into place."""
+        return self.dir / "staging"
+
+    @property
     def settings_path(self) -> Path:
         return self.dir / "settings.json"
 

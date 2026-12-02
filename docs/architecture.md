@@ -13,8 +13,9 @@ offgit is two entry points from one Python distribution:
  │  ├ gitrepo (git CLI)     │   no tty/forwards)  │   offgitd rpc          │
  │  ├ paths (dirfd I/O)     │ ──── 1 JSON req ──► │    ├ protocol validation     │
  │  ├ reconcile (planner)   │ ◄─── 1 JSON resp ── │    ├ maintenance.lock (sh)   │
- │  └ .git/offgit/ (state,  │                     │    └ SQLite store (WAL)      │
- │     lock, journals)      │                     │ /var/lib/offgit/store.sqlite3│
+ │  └ .git/offgit/ (state,  │  (large files:      │    ├ SQLite store (WAL)      │
+ │     lock, journals,      │   JSON line + raw   │    └ blobs/<aa>/<sha256>     │
+ │     staging)             │   byte stream)      │ /var/lib/offgit/             │
  └──────────────────────────┘                     │ systemd timer → backup ─────►│── restic ─► rclone ─► Google Drive
                                                   └──────────────────────────────┘
 ```
@@ -31,12 +32,14 @@ background work.
 | `offgit/paths.py` | Registry path rules, collision checks, dirfd + `O_NOFOLLOW` reads, atomic writes |
 | `offgit/config.py` | Global client config (TOML, validated, atomic 0600 writes) |
 | `offgit/local_state.py` | `.git/offgit/state.json`, worktree lock, pending record, recovery journals |
-| `offgit/protocol.py` | RPC v1 framing, strict JSON, schema validation, limits, base64 |
-| `offgit/transport.py` | `SSHTransport` (bounded subprocess I/O), `LocalTransport` (tests), `RpcClient` |
+| `offgit/protocol.py` | RPC v1/v2 framing, strict JSON, schema validation, limits, base64 |
+| `offgit/sizes.py` | Inline/stream split, "large file" and warning thresholds, `human_bytes` |
+| `offgit/transport.py` | `SSHTransport` (bounded subprocess I/O, byte streams), `LocalTransport` (tests), `RpcClient` |
 | `offgit/reconcile.py` | Pure three-way classifier and planner |
 | `offgit/client.py` | Command implementations |
 | `offgit/output.py`, `offgit/cli.py` | Rich/JSON rendering, Typer CLI |
-| `offgit/server/store.py` | Transactions, CAS, idempotency, manifests, history |
+| `offgit/server/store.py` | Transactions, CAS, idempotency, manifests, history, retention, gc |
+| `offgit/server/blobs.py` | Content-addressed blob files, resumable uploads, free-space checks |
 | `offgit/server/rpc.py` | Request dispatch, error mapping, locks |
 | `offgit/server/schema.py`, `migrations/` | Connection pragmas, schema creation and checks, full verification |
 | `offgit/server/backup.py`, `restore.py`, `export.py`, `migrate.py` | Admin operations |
@@ -93,20 +96,37 @@ worktree has independent bases.
 - `pending.json`: written durably *before* a mutation is sent (see "Unknown outcomes").
 - `recovery/<operation-id>/journal.json` + `files/NNNN`: see "Pull journal".
 
-## Server store (schema v1)
+## Server store (schema v2)
 
 | Table | Content |
 |---|---|
 | `server_meta` | `server_id` (persistent), `server_epoch` (changes on restore), `schema_version`, restore provenance |
-| `projects` | `id` (key), `canonical_remote` (unique), head `revision` |
-| `blobs` | `sha256` → `size`, `data`; content-addressed and deduplicated, verified on read |
+| `projects` | `id` (key), `canonical_remote` (unique), head `revision`, `large_keep_versions` |
+| `blobs` | `sha256` → `size`, `pruned_at`; the bytes live in `blobs/<aa>/<sha256>` (content-addressed, deduplicated, immutable, verified on read) |
 | `revisions` | `(project_id, revision)` → UTC timestamp, advisory device label, operation, request id |
 | `revision_files` | complete immutable manifest per revision: `path`, `blob_sha256`, `registered`, `changed_revision` |
 | `requests` | idempotency records (`request_id`, digest, stored response), newest 20,000 kept |
 
 Tables are `STRICT`, with foreign keys enforced, WAL mode, `synchronous=FULL` and a bounded busy
 timeout. A removal writes a tombstone (`registered=0`, keeping the last content hash), so history
-stays complete. Re-registering a tombstoned path is allowed. Blobs are never deleted.
+stays complete. Re-registering a tombstoned path is allowed.
+
+Blobs are never deleted, with one exception: versions of files over 1 GiB. For every path, the
+current version plus `large_keep_versions` previous versions are kept (default 1, set with
+`offgit retention N`, 0 allowed).
+- Older versions are marked `pruned_at` in the same transaction and their files are deleted
+  right after. History still lists them as `(pruned)`, and restoring one fails with
+  `blob_pruned`.
+- Raising N needs enough free space for N more copies of the project's large files. Pruned
+  versions do not come back.
+
+Schema 1 (0.1.4 and older) kept the bytes inside SQLite. `offgitd migrate` (run by the
+installer) exports them to files, then `VACUUM`s.
+
+**Large files.** Files ≤ 8 MiB still travel inline (base64 in the mutation). Larger ones are
+streamed first with `blob_put` (resumable) and then referenced by hash in the mutation. Downloads
+over 8 MiB use `blob_get` into `.git/offgit/staging/` (resumable `.part` files, verified, then
+renamed into place). Memory use is bounded by the chunk size, not the file size.
 
 ### Mutation transaction
 
@@ -120,10 +140,13 @@ BEGIN IMMEDIATE
   per path: registered + expected_sha256 == current else path_conflict
   compute new full manifest; all no-op → no new revision
   enforce collisions / max_paths / max_project_bytes
+  inline blobs: free-space check, write files; streamed blobs: file must exist (blob_missing)
   INSERT OR IGNORE blobs; INSERT revision; INSERT manifest rows
+  mark versions beyond retention pruned
   UPDATE projects SET revision=new WHERE revision=old (rowcount must be 1)
   INSERT requests(request_id, digest, response)
 COMMIT     (any exception → ROLLBACK; nothing partial is ever visible)
+unlink files of pruned blobs (under the exclusive blobs.lock; skipped if busy, gc retries)
 ```
 
 Reads (`manifest`, `fetch`, `history`, `get_file`) each run inside one read transaction, so
@@ -203,6 +226,9 @@ bytes are never resubmitted under an old request id.
 | `locks/backup.lock` | backup, forget/check, backup-init, restore | exclusive |
 | `locks/maintenance.lock` | every RPC, snapshot creation | shared |
 | `locks/maintenance.lock` | restore, migrate | exclusive (waits for in-flight RPCs, blocks new ones) |
+| `locks/blobs.lock` | mutations, uploads, downloads, backup staging, export | shared |
+| `locks/blobs.lock` | deleting blob files (pruning, `offgitd gc`) | exclusive |
 | SQLite `BEGIN IMMEDIATE` | every mutation | serializes writers, CAS inside |
 
-Lock order is always `backup.lock` then `maintenance.lock`, so there are no cycles.
+Lock order is always `backup.lock`, then `maintenance.lock`, then `blobs.lock`, so there are
+no cycles.
