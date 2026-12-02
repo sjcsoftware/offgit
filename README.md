@@ -12,7 +12,7 @@
 
 ### Versioned sync for files Git ignores.
 
-`AGENTS.md`, `PLAN.md`, `TODO.md`: kept in sync across your machines, never committed.
+`.env`, `PLAN.md`, `TODO.md` kept in sync across your machines.
 
 [Install](#install) · [Quick Start](#quick-start) · [How it works](#how-it-works) · [Docs](#docs)
 
@@ -21,9 +21,11 @@
 ---
 
 ```sh
-offgit init -f AGENTS.md PLAN.md     # once, at the root of a Git clone
-offgit push                          # end of session
-offgit pull                          # on any other clone of the same remote
+offgit init -f .env PLAN.md    # once, at the project root
+offgit push                    # to your Pi, NAS, etc.
+
+# --Another machine--
+offgit pull               # Detects `git remote -v` and auto-pulls relevant files        
 ```
 
 > [!IMPORTANT]
@@ -52,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/sjcsoftware/offgit/main/deploy/inst
 ```
 
 This creates a no-sudo `offgit` user, `/opt/offgit/venv`, and `/var/lib/offgit`. It never
-touches your firewall, Tailscale, or `sshd_config`. [Server setup →](docs/server-setup.md)
+touches your firewall, Tailscale, or `sshd_config`. [Server setup](docs/server-setup.md)
 
 ## Quick Start
 
@@ -65,16 +67,18 @@ echo 'restrict,command="/opt/offgit/venv/bin/offgit-server rpc" ssh-ed25519 AAAA
 
 > Client
 ```sh
-# 1) Connect (the host key must already be in known_hosts)
+# 1) Connect Once (the host key must already be in known_hosts)
 offgit configure --host pi5 --user offgit --identity ~/.ssh/offgit_ed25519
 offgit doctor
 
 # 2) First machine: register ignored files
 cd ~/projects/myapp
-offgit init -f AGENTS.md PLAN.md TASKS.md
+offgit init -f .env PLAN.md TASKS.md
 
-# 3) Other machines: no init, the Git remote identifies the project
-cd ~/Developer/myapp && git pull && offgit pull
+# 3) Other machines: automatically identifies repo with git remote address
+cd ~/Developer/myapp
+git pull
+offgit pull
 
 # 4) Day to day
 offgit status
