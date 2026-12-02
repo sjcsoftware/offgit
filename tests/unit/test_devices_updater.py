@@ -275,3 +275,39 @@ def test_can_write_directly_with_unreadable_service_home(tmp_path: Path) -> None
         assert can_write_directly(ssh / "authorized_keys", "no-such-offgit-user") is False
     finally:
         ssh.parent.chmod(0o700)
+
+
+def test_server_update_runs_installer_with_umask_022(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression (0.1.2): the installer inherited offgitd's umask 077, so pip left the
+    package unreadable to everyone but root."""
+    from typer.testing import CliRunner
+
+    from offgit.server import cli as server_cli
+
+    seen: dict[str, object] = {}
+
+    def fake_run(argv, **kw):  # type: ignore[no-untyped-def]
+        mask = os.umask(0)
+        os.umask(mask)
+        seen["umask"], seen["argv"] = mask, argv
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(updater, "is_managed_server_install", lambda: True)
+    monkeypatch.setattr(updater, "server_installer", lambda v: b"#!/usr/bin/env bash\n")
+    monkeypatch.setattr(server_cli.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(server_cli.subprocess, "run", fake_run)
+    old = os.umask(0o077)
+    try:
+        r = CliRunner().invoke(server_cli.app, ["update", "--version", "9.9.9"])
+    finally:
+        os.umask(old)
+    assert r.exit_code == 0, r.output
+    assert seen["umask"] == 0o022
+    assert seen["argv"] == ["bash", "-s", "--", "--version", "v9.9.9"]
+
+
+def test_installer_forces_readable_app_files() -> None:
+    script = (Path(__file__).parents[2] / "deploy" / "install-server.sh").read_text()
+    body = script[script.index("main() {") :]
+    assert body.index("umask 022") < body.index("WITH_BACKUP_TOOLS=0")  # set first thing in main
+    assert 'chmod -R a+rX,go-w "${APP_DIR}"' in script

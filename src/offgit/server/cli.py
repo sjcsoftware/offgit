@@ -652,6 +652,7 @@ def update(
         script = server_installer(target)
     except UpdateError as exc:
         _fail(str(exc), 3)
+    os.umask(0o022)  # offgitd runs with 077; installed application files must stay world-readable
     proc = subprocess.run(
         ["bash", "-s", "--", "--version", f"v{target}"], input=script, check=False
     )

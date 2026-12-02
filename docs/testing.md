@@ -1,6 +1,6 @@
 # Test report
 
-Report for 0.1.2, run on 2026-12-02.
+Report for 0.1.3, run on 2026-12-02.
 
 **Environment:** Ubuntu 24.04 x86-64, Git 2.43.0, OpenSSH 9.6p1, SQLite 3.47.1 (uv CPython) /
 3.45 (system), uv 0.11.14. restic 0.20.0 (official release binary, checksum verified) was put
@@ -14,11 +14,11 @@ uv sync --all-groups
 uv run ruff check .              # All checks passed
 uv run ruff format --check .     # 53 files already formatted
 uv run mypy                      # Success: no issues found in 30 source files
-uv run pytest -ra                # 265 passed, 1 skipped (restic not installed)
-PATH=/path/to/restic:$PATH uv run pytest      # 266 passed
+uv run pytest -ra                # 267 passed, 1 skipped (restic not installed)
+PATH=/path/to/restic:$PATH uv run pytest      # 268 passed
 for v in 3.11 3.12 3.13; do uv run --isolated --python $v --all-groups pytest -q; done
-#   3.11: 266 passed · 3.12: 266 passed · 3.13: 266 passed   (restic on PATH)
-uv build && uv tool install dist/offgit-0.1.2-py3-none-any.whl   # offgit/offgitd 0.1.2
+#   3.11: 268 passed · 3.12: 268 passed · 3.13: 268 passed   (restic on PATH)
+uv build && uv tool install dist/offgit-0.1.3-py3-none-any.whl   # offgit/offgitd 0.1.3
 deploy/install-server.sh --dry-run                               # plan printed, exit 0
 systemd-analyze verify deploy/*.service deploy/*.timer           # only "binary not installed here"
 ```
@@ -34,7 +34,7 @@ systemd-analyze verify deploy/*.service deploy/*.timer           # only "binary 
 | `integration/test_failures.py` | 25 | rollback at all 7 transaction phases (push) and in init; idempotent replay and id reuse; stale CAS, path conflict, epoch mismatch; pinned fetch; corrupted blob; uninitialized server; DB busy timeout; two concurrent writer **processes**; dropped response after commit, then recovery; lost request abandoned and never resent; unreachable server; invalid response; download hash failure writes nothing; failure halfway through apply (journal, accurate status, resume); crash between file write and state save; crash before write; local edit during pull aborts; interrupted `init` re-run reports success |
 | `integration/test_cli_ssh.py` | 12 | real `offgit` subprocess → fake `ssh` (argv validated) → real `offgitd rpc` subprocess: `init -f A B C`, repeated `-f`, no-op output, JSON single document without ANSI and contents, exit codes 0/2/3/4/5, non-interactive confirmation, NO_COLOR/`--no-color`, credentials never logged, `configure` (failed check keeps config, injection refused, 0600, port), doctor/projects, version/help, diff/history |
 | `integration/test_backup_restore.py` | 15 | online snapshot during concurrent pushes; fake-restic success (args, env, health), no credentials in stage, failure and partial (exit 1/3) keep last success with redacted error, wrong/unrecorded repository refused, password-file mode, backup lock, forget args and refusal after failure, redaction; restore via `restic restore` hierarchy with new epoch, history, safety copy, then client rebaseline and resolve; tampered stage rejected; offline `snapshot` → `restore` CLI with confirmation; **real restic** roundtrip (skipped if restic is absent) |
-| `unit/test_devices_updater.py` | 31 | public-key parsing/fingerprints, device target and name validation, forced-command safety, authorized_keys add/remove/list (idempotent, comments preserved, 0600, legacy `offgit-server` lines), on-device script in a sandboxed HOME (key creation, host-key pin, conflict detection, hostile-label quoting), version compare, PyPI parsing, install-method detection, `offgit update` CLI, `offgitd update` refusal outside `/opt/offgit`, admin without access to the service user's `~/.ssh` falls back to sudo (0.1.1 regression) |
+| `unit/test_devices_updater.py` | 33 | public-key parsing/fingerprints, device target and name validation, forced-command safety, authorized_keys add/remove/list (idempotent, comments preserved, 0600, legacy `offgit-server` lines), on-device script in a sandboxed HOME (key creation, host-key pin, conflict detection, hostile-label quoting), version compare, PyPI parsing, install-method detection, `offgit update` CLI, `offgitd update` refusal outside `/opt/offgit`, admin without access to the service user's `~/.ssh` falls back to sudo (0.1.1 regression), `offgitd update` runs the installer with umask 022 and the installer forces readable app files (0.1.2 regression) |
 | `e2e/test_acceptance.py` | 1 | §12 acceptance scenario, CLI only (below) |
 | `e2e/test_real_sshd.py` | 2 | unprivileged **real OpenSSH sshd** + `restrict,command=` key: configure/init/pull/push over real ssh; requested command not executed; PTY refused; port forwarding "administratively prohibited"; unauthorized key refused; unknown host key → exit 3; **`offgitd add`** over real SSH into a sandboxed device (key created, host key pinned, key authorized, `offgit configure` run remotely, re-run idempotent), the device syncs, `offgitd remove` revokes it (exit 3) |
 

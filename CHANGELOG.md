@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3 — 2026-12-02
+
+- Fix: `offgitd update` left the upgraded package readable only by root. The installer
+  inherited offgitd's umask 077, which broke `offgitd` for admins and RPC for the `offgit`
+  user. The installer now sets umask 022 and repairs `/opt/offgit` permissions
+  (`chmod -R a+rX,go-w`), so running it, or `offgitd update`, also fixes an affected 0.1.2
+  install. Manual repair: `sudo chmod -R a+rX /opt/offgit`.
+
 ## 0.1.2 — 2026-12-02
 
 - Fix: `offgitd add`, `devices` and `remove` crashed with `PermissionError` when run from an

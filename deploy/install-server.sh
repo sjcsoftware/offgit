@@ -61,6 +61,9 @@ fetch_source() {
 }
 
 main() {
+# Application files must be world-readable (the offgit user runs them); never inherit a
+# stricter umask from the caller (offgitd itself runs with 077).
+umask 022
 WITH_BACKUP_TOOLS=0
 ENABLE_TIMER=0
 DRY_RUN=0
@@ -171,7 +174,7 @@ if [[ ! -x "${VENV}/bin/python" ]]; then
 fi
 run "${VENV}/bin/python" -m pip install --upgrade --no-input --disable-pip-version-check "${SOURCE}"
 run chown -R root:root "${APP_DIR}"
-run chmod -R go-w "${APP_DIR}"
+run chmod -R a+rX,go-w "${APP_DIR}"   # also repairs installs damaged by offgitd 0.1.1/0.1.2 update
 run ln -sfn "${VENV}/bin/offgitd" /usr/local/bin/offgitd
 # 0.1.0 named the server "offgit-server"; keep that name only if authorized_keys still uses it.
 if grep -qs "offgit-server rpc" "${DATA_DIR}/.ssh/authorized_keys"; then
