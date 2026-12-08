@@ -1654,23 +1654,49 @@ def cmd_list(ctx: Context) -> Report:
 
 
 def cmd_add(
-    ctx: Context, files: list[str], *, yes: bool = False, confirm: Confirm | None = None
+    ctx: Context,
+    files: list[str],
+    dirs: list[str] | None = None,
+    *,
+    yes: bool = False,
+    confirm: Confirm | None = None,
 ) -> Report:
     report = ctx.report("add")
-    if not files:
-        raise UsageError("add needs at least one file", code="no_files")
-    paths = [normalize_user_path(f) for f in files]
-    check_collisions(paths)
+    if not files and not dirs:
+        raise UsageError(
+            "add needs at least one file or directory: offgit add FILE... | -r DIR...",
+            code="no_files",
+        )
+    explicit = [normalize_user_path(f) for f in files]
+    seen = set(explicit)
+    expanded: list[str] = []
+    for p in _expand_dirs(ctx, dirs or [], report):
+        if p not in seen:
+            seen.add(p)
+            expanded.append(p)
+    check_collisions(explicit + expanded)
     with ctx.local.lock():
         for _attempt in range(MAX_CAS_ATTEMPTS):
             state, view = _prepare(ctx, mutate=True, report=report)
-            already = [p for p in paths if p in view.registered]
+            already = [p for p in explicit if p in view.registered]
             if already:
                 raise UsageError(
                     f"Already registered: {', '.join(already)}; add never overwrites registrations",
                     code="already_registered",
                     hint="Use 'offgit push' to upload changes",
                 )
+            # A directory may hold files registered earlier: those are skipped, not refused,
+            # so re-running 'add -r DIR' picks up only the new files.
+            skipped = [p for p in expanded if p in view.registered]
+            paths = explicit + [p for p in expanded if p not in view.registered]
+            report.data["already_registered"] = skipped
+            if not paths:
+                report.summary = (
+                    f"Nothing to add · {len(skipped)} file{'s' if len(skipped) != 1 else ''} "
+                    f"already registered · revision {view.revision}"
+                )
+                report.data["revision"] = view.revision
+                return _finish(report, ctx)
             check_collisions(list(view.registered) + paths)
             if len(view.registered) + len(paths) > view.limits["max_paths"]:
                 raise UsageError(
@@ -1713,7 +1739,10 @@ def cmd_add(
                 raise
             for p in paths:
                 report.add(p, "registered", "ok", sha256=obs[p].sha256, size=obs[p].size)
-            report.summary = f"Added {len(paths)} file{'s' if len(paths) != 1 else ''} · revision {view.revision} → {result['revision']}"
+            report.summary = f"Added {len(paths)} file{'s' if len(paths) != 1 else ''}"
+            if skipped:
+                report.summary += f" ({len(skipped)} already registered)"
+            report.summary += f" · revision {view.revision} → {result['revision']}"
             report.data["revision"] = result["revision"]
             return _finish(report, ctx)
     raise ConflictError("Server kept changing; nothing was added", code="stale_revision")

@@ -82,6 +82,10 @@ experience > performance.
   files and nested repositories are skipped with a warning. Each file is still re-checked like an
   explicit `-f` path. Extra positional arguments go to `-r` when only `-r` is given; with both
   flags they are refused as ambiguous.
+- **`add -r DIR`** expands directories the same way. Files under the directory that are already
+  registered are skipped rather than refused, so re-running it only registers new files; an
+  explicitly named file that is already registered is still refused. Bare arguments to `add` are
+  files, except when only `-r` is given, matching `init`.
 - **Every mutating command settles pending requests and recovers journals first.** Read-only
   commands (`status`, `diff`, `list`, `history`, dry runs) only report them and never write.
 - **Full manifest per revision** (simple at ≤ 10,000 paths) rather than deltas. Tombstones keep the

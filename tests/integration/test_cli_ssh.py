@@ -68,6 +68,28 @@ def test_init_directories_and_files(ws) -> None:  # type: ignore[no-untyped-def]
     assert "Registered 3 files" in proc.stdout
 
 
+def test_add_directories_and_files(ws) -> None:  # type: ignore[no-untyped-def]
+    assert run_offgit(ws, "init", "-f", "AGENTS.md").returncode == 0
+    for rel in ("docs/a.md", "docs/deep/b.md"):
+        (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+        (ws / rel).write_text(rel)
+    proc = run_offgit(ws, "add", "-f", "PLAN.md", "TASKS.md", "--dir", "docs")
+    assert proc.returncode == 2
+    assert "ambiguous" in proc.stderr
+    proc = run_offgit(ws, "add", "-r", "docs/", "-f", "PLAN.md")
+    assert proc.returncode == 0, proc.stderr
+    assert "✓ docs/deep/b.md" in proc.stdout
+    assert "Added 3 files" in proc.stdout
+    (ws / "docs" / "c.md").write_text("c")
+    # With only -r, extra arguments are directories (as with init), so a file there is refused.
+    proc, doc = jrun(ws, "add", "TASKS.md", "-r", "docs")
+    assert proc.returncode == 2 and doc["error"]["code"] == "not_a_directory"
+    proc, doc = jrun(ws, "add", "-r", "docs", "-f", "TASKS.md")
+    assert proc.returncode == 0, proc.stderr
+    assert sorted(f["path"] for f in doc["files"]) == ["TASKS.md", "docs/c.md"]
+    assert sorted(doc["already_registered"]) == ["docs/a.md", "docs/deep/b.md"]
+
+
 def test_noop_push_output_and_json(ws) -> None:  # type: ignore[no-untyped-def]
     run_offgit(ws, "init", "-f", "AGENTS.md", "PLAN.md", "TASKS.md")
     proc = run_offgit(ws, "push")
