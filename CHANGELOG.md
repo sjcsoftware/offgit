@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.6 — 2026-12-09
+
+- **`offgit add -r DIR [DIR...]`** (`--dir`) registers every file under a directory that Git
+  ignores and does not track, recursively, like `init -r`. Files under the directory that are
+  already registered are skipped, so re-running `add -r DIR` picks up only new files (`Nothing to
+  add` when there are none; `--json` lists the skipped ones in `already_registered`). A file named
+  explicitly is still refused if it is already registered. `add` now also accepts `-f FILE...`;
+  bare arguments are still files, except when only `-r` is given, where they are directories.
+
 ## 0.1.5 — 2026-12-02
 
 - **`offgit init -r DIR [DIR...]`** (`--dir`) registers every file under a directory that Git

@@ -244,6 +244,39 @@ def configure(
     _run(g, "configure", run)
 
 
+def _files_and_dirs(
+    g: Globals,
+    command: str,
+    file: list[str] | None,
+    directory: list[str] | None,
+    more: list[str] | None,
+    *,
+    bare: str | None,
+) -> tuple[list[str], list[str]]:
+    """Split ``-f FILE...``, ``-r DIR...`` and extra positional arguments.
+
+    Extra arguments belong to ``-r`` when only ``-r`` is given, otherwise they are files.
+    With both flags they are ambiguous. ``bare`` is the usage error for extra arguments
+    without any flag (``None`` accepts them as files).
+    """
+    files = list(file or [])
+    dirs = list(directory or [])
+    usage = None
+    if more and not file and not directory:
+        usage = bare
+    elif more and file and directory:
+        usage = "Extra arguments are ambiguous with both -f and -r; repeat the flag for each one"
+    if usage:
+        out = Output(json_mode=g.json, no_color=g.no_color, quiet=g.quiet, verbose=g.verbose)
+        out.emit_error(command, ConfigError(usage, code="usage_error"))
+        raise typer.Exit(2)
+    if directory and not file:
+        dirs += list(more or [])
+    else:
+        files += list(more or [])
+    return files, dirs
+
+
 @app.command()
 def init(
     ctx: typer.Context,
@@ -277,21 +310,14 @@ def init(
 ) -> None:
     """Register the project and upload the selected ignored files atomically."""
     g = _g(ctx, json_, no_color, verbose, quiet, remote)
-    files = list(file or [])
-    dirs = list(directory or [])
-    usage = None
-    if more and not file and not directory:
-        usage = "Use: offgit init -f FILE [FILE...] or offgit init -r DIR [DIR...]"
-    elif more and file and directory:
-        usage = "Extra arguments are ambiguous with both -f and -r; repeat the flag for each one"
-    if usage:
-        out = Output(json_mode=g.json, no_color=g.no_color, quiet=g.quiet, verbose=g.verbose)
-        out.emit_error("init", ConfigError(usage, code="usage_error"))
-        raise typer.Exit(2)
-    if directory:
-        dirs += list(more or [])
-    else:
-        files += list(more or [])
+    files, dirs = _files_and_dirs(
+        g,
+        "init",
+        file,
+        directory,
+        more,
+        bare="Use: offgit init -f FILE [FILE...] or offgit init -r DIR [DIR...]",
+    )
     _run(
         g,
         "init",
@@ -413,7 +439,30 @@ def projects(ctx: typer.Context, json_: JsonOpt = False, no_color: NoColorOpt = 
 @app.command()
 def add(
     ctx: typer.Context,
-    files: Annotated[list[str], typer.Argument(help="Existing ignored files to register.")],
+    files: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Existing ignored files to register (directories when only -r is given).",
+            show_default=False,
+        ),
+    ] = None,
+    file: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-f",
+            "--file",
+            help="File to register (ignored, untracked). Accepts several after one -f.",
+        ),
+    ] = None,
+    directory: Annotated[
+        list[str] | None,
+        typer.Option(
+            "-r",
+            "--dir",
+            help="Directory whose Git-ignored, untracked files to register (recursive); "
+            "files already registered are skipped. Accepts several after one -r.",
+        ),
+    ] = None,
     yes: YesOpt = False,
     json_: JsonOpt = False,
     no_color: NoColorOpt = False,
@@ -422,7 +471,12 @@ def add(
 ) -> None:
     """Register more files (never overwrites an existing registration)."""
     g = _g(ctx, json_, no_color, quiet=quiet, remote=remote)
-    _run(g, "add", lambda out: cmd_add(_context(g), files, yes=yes, confirm=_confirm(g)))
+    paths, dirs = _files_and_dirs(g, "add", file, directory, files, bare=None)
+    _run(
+        g,
+        "add",
+        lambda out: cmd_add(_context(g), paths, dirs, yes=yes, confirm=_confirm(g)),
+    )
 
 
 @app.command()

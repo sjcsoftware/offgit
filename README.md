@@ -97,7 +97,8 @@ offgit push
 | `init -f FILE…` / `init -r DIR…` | Register the project with ignored files, or every ignored file under a directory. |
 | `push` / `pull` / `sync` | Upload local changes / download server changes / both. `--dry-run` changes nothing. |
 | `status` / `diff` / `list` | Per-file state, unified diff server → local, and registered files. Read-only. |
-| `add` / `remove` | Register more files, or unregister for all devices (local files kept). |
+| `add FILE…` / `add -r DIR…` | Register more files, or every new ignored file under a directory. |
+| `remove` | Unregister files for all devices (local files kept). |
 | `history` / `restore FILE -r N` | Revision log, and republish an old version as a new revision. |
 | `push --prefer-local F` / `pull --prefer-remote F` | Resolve a conflict explicitly; the other side's copy is kept. |
 | `rebaseline` | Re-verify after the server was restored from backup. |

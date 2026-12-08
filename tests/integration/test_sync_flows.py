@@ -339,6 +339,57 @@ def test_add_remove_and_discovery(pair, ctx_for, server) -> None:  # type: ignor
     assert rep.exit_code == 0
 
 
+def test_add_directory_registers_only_new_ignored_files(pair, ctx_for) -> None:  # type: ignore[no-untyped-def]
+    a, b = pair
+    for rel, data in (("docs/a.md", b"a"), ("docs/sub/b.bin", b"\x00b"), ("BUGS.md", b"bugs")):
+        (a / rel).parent.mkdir(parents=True, exist_ok=True)
+        (a / rel).write_bytes(data)
+    os.symlink("a.md", a / "docs" / "link.md")
+    rep = cmd_add(ctx_for(a), ["BUGS.md", "docs/a.md"], ["./docs/"])
+    assert states(rep) == {
+        "BUGS.md": "registered",
+        "docs/a.md": "registered",
+        "docs/sub/b.bin": "registered",
+        "docs/link.md": "skipped: not a regular file",
+    }
+    assert rep.data["revision"] == 2 and rep.data["already_registered"] == []
+
+    # Re-running on the same directory adds only what is new; registered files are skipped.
+    rep = cmd_add(ctx_for(a), [], ["docs"])
+    assert rep.data["revision"] == 2 and "Nothing to add" in (rep.summary or "")
+    assert sorted(rep.data["already_registered"]) == ["docs/a.md", "docs/sub/b.bin"]
+    (a / "docs" / "sub" / "c.md").write_bytes(b"c")
+    rep = cmd_add(ctx_for(a), [], ["docs"])
+    assert states(rep) == {
+        "docs/sub/c.md": "registered",
+        "docs/link.md": "skipped: not a regular file",
+    }
+    assert rep.data["revision"] == 3 and "(2 already registered)" in (rep.summary or "")
+
+    # An explicitly named file is still refused when it is already registered.
+    with pytest.raises(UsageError) as ei:
+        cmd_add(ctx_for(a), ["docs/a.md"], ["docs"])
+    assert ei.value.code == "already_registered"
+    for dirs, code in (
+        ([], "no_files"),
+        (["missing"], "dir_missing"),
+        (["README.md"], "not_a_directory"),
+    ):
+        with pytest.raises(UsageError) as ei:
+            cmd_add(ctx_for(a), [], dirs)
+        assert ei.value.code == code
+    (a / "notes").mkdir()
+    (a / "notes" / "plain.md").write_bytes(b"not ignored")
+    with pytest.raises(UsageError) as ei:
+        cmd_add(ctx_for(a), [], ["notes"])
+    assert ei.value.code == "no_ignored_files"
+
+    cmd_pull(ctx_for(b))
+    assert (b / "docs" / "sub" / "b.bin").read_bytes() == b"\x00b"
+    assert (b / "docs" / "sub" / "c.md").read_bytes() == b"c"
+    assert not (b / "docs" / "link.md").exists()
+
+
 def rep_pid(repo, ctx_for) -> str:  # type: ignore[no-untyped-def]
     return ctx_for(repo).identity.project_id
 
