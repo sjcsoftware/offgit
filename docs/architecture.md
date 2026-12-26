@@ -36,6 +36,8 @@ background work.
 | `offgit/sizes.py` | Inline/stream split, "large file" and warning thresholds, `human_bytes` |
 | `offgit/transport.py` | `SSHTransport` (bounded subprocess I/O, byte streams), `LocalTransport` (tests), `RpcClient` |
 | `offgit/reconcile.py` | Pure three-way classifier and planner |
+| `offgit/selection.py` | What a pull would bring, and which part of it: patterns, numbers (pure) |
+| `offgit/progress.py` | Transfer events passed from the client to whoever draws them |
 | `offgit/client.py` | Command implementations |
 | `offgit/output.py`, `offgit/cli.py` | Rich/JSON rendering, Typer CLI |
 | `offgit/server/store.py` | Transactions, CAS, idempotency, manifests, history, retention, gc |
@@ -124,9 +126,9 @@ Schema 1 (0.1.4 and older) kept the bytes inside SQLite. `offgitd migrate` (run 
 installer) exports them to files, then `VACUUM`s.
 
 **Large files.** Files ≤ 8 MiB still travel inline (base64 in the mutation). Larger ones are
-streamed first with `blob_put` (resumable) and then referenced by hash in the mutation. Downloads
-over 8 MiB use `blob_get` into `.git/offgit/staging/` (resumable `.part` files, verified, then
-renamed into place). Memory use is bounded by the chunk size, not the file size.
+streamed first with `blob_put` (resumable) and then referenced by hash in the mutation. `pull` and
+`sync` download files of every size with `blob_get` into `.git/offgit/staging/` (resumable `.part`
+files, verified, then renamed into place). Only `diff` uses inline `fetch` content. Memory use is bounded by the chunk size, not the file size.
 
 ### Mutation transaction
 
@@ -177,10 +179,16 @@ conflicted paths, requires confirmation, and still goes through CAS.
 manifest, re-hashes local files and re-plans; a stale payload is never resent. Forced
 resolutions are never retried: the user must look again.
 
+**Partial pulls.** `pull PATH...` and `pull --select` drop every unselected file before the plan is
+made. Those files cannot block the pull, and neither they nor their recorded bases change.
+`diff --stat` and `--select` show the same `selection.Listing`. `--select` does not hold the
+worktree lock while the user decides. Afterwards it plans again under the lock and compares each
+selected file (state, server hash, local hash) with what was shown; if one differs, it asks again.
+`pull PATH...` resolves its patterns again on every re-plan.
+
 ## Pull journal
 
-Downloads are fetched pinned to the planned revision and verified (size + SHA-256) in memory.
-Then:
+Downloads are pinned to the planned revision, staged and verified (size + SHA-256). Then:
 
 1. Ignore and tracked status and path safety are re-checked, and current local bytes are
    re-hashed. Any change aborts before any write.

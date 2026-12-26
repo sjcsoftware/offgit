@@ -2,11 +2,15 @@
 
 ``SSHTransport`` runs ``ssh`` with an argv list (never a shell), strict host-key
 checking, BatchMode, no TTY and no forwarding, and a *fixed* remote command.
-Stdout/stderr are read concurrently with hard byte caps and an overall timeout.
+Stdout/stderr are read concurrently with hard byte caps.
 
-File contents bigger than the inline budget travel over a *stream*
-(:meth:`Transport.open_stream`): one ssh session per batch whose only timeout
-is inactivity, so multi-gigabyte transfers are not cut off by a wall clock.
+Mutations have an overall timeout.  Everything that only *receives* data (read
+requests, downloads) has two limits instead: ``timeout`` for the first byte of the
+response, and ``stall`` for silence after it.  Any received byte restarts the stall
+timer, so a slow link is never cut off by a wall clock.
+
+File contents travel over a *stream* (:meth:`Transport.open_stream`): one ssh session
+per batch.  Uploads tolerate long silences, because the server may be hashing.
 
 ``LocalTransport`` runs the real RPC handler in-process with the same framing;
 it exists for tests and is never selected by configuration.
@@ -15,6 +19,7 @@ it exists for tests and is never selected by configuration.
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import shutil
 import subprocess
@@ -24,8 +29,8 @@ import uuid
 from collections.abc import Callable, Iterable
 from typing import IO, Any, Protocol
 
-from offgit import __version__
-from offgit.config import ServerConfig
+from offgit import __version__, sizes
+from offgit.config import DEFAULT_OPERATION_TIMEOUT, DEFAULT_STALL_TIMEOUT, ServerConfig
 from offgit.errors import (
     EXIT_CONFLICT,
     EXIT_CONNECTIVITY,
@@ -40,6 +45,7 @@ from offgit.protocol import (
     MAX_MESSAGE_BYTES,
     MAX_STDERR_BYTES,
     PROTOCOL_VERSION,
+    READ_OPERATIONS,
     dumps,
     loads_strict,
     validate_response_envelope,
@@ -99,6 +105,28 @@ class RemoteError(OffgitError):
         self.exit_code = _REMOTE_EXIT.get(code, EXIT_CONNECTIVITY)
 
 
+class StallError(TransportError):
+    """The server sent nothing for too long; retrying at once would only wait again."""
+
+    default_code = "timeout"
+
+
+def _silence_error(
+    what: str, *, first_byte: bool, seconds: float, hint: str = "Re-run the command"
+) -> StallError:
+    return StallError(
+        f"no response within {seconds:g}s from {what}"
+        if first_byte
+        else f"no data received for {seconds:g}s from {what}",
+        maybe_sent=True,
+        hint=hint,
+        details={"phase": "first_byte" if first_byte else "stalled", "seconds": seconds},
+    )
+
+
+RESUME_HINT = "Re-run the command; the download resumes where it stopped"
+
+
 class StreamChannel(Protocol):
     """A bidirectional byte stream to one server process (one request)."""
 
@@ -108,15 +136,21 @@ class StreamChannel(Protocol):
 
     def readline(self, limit: int) -> bytes: ...
 
-    def read(self, n: int) -> bytes: ...
+    def read(self, n: int) -> bytes:
+        """Up to ``n`` bytes, as soon as any are available (``b""`` at the end)."""
+        ...
 
     def close(self) -> None: ...
 
+    def abort(self) -> None:
+        """Close without waiting for the other side."""
+        ...
+
 
 class Transport(Protocol):
-    def call(self, payload: bytes, *, timeout: float) -> bytes: ...
+    def call(self, payload: bytes, *, timeout: float, stall: float | None = None) -> bytes: ...
 
-    def open_stream(self, *, timeout: float) -> StreamChannel: ...
+    def open_stream(self, *, timeout: float, stall: float | None = None) -> StreamChannel: ...
 
     def describe(self) -> str: ...
 
@@ -135,6 +169,10 @@ class _Watchdog:
 
     def touch(self) -> None:
         self.last = time.monotonic()
+
+    def pause(self) -> None:
+        """Stop counting: we are busy ourselves, not waiting for the other side."""
+        self.last = math.inf
 
     def _run(self) -> None:
         while not self._stop.wait(min(1.0, self.timeout / 4)):
@@ -190,25 +228,34 @@ class SSHTransport:
         argv += ["--", c.host, c.remote_command]
         return argv
 
-    def call(self, payload: bytes, *, timeout: float) -> bytes:
-        return run_bounded(self.argv(), payload, timeout=timeout, what=self.describe())
+    def call(self, payload: bytes, *, timeout: float, stall: float | None = None) -> bytes:
+        return run_bounded(self.argv(), payload, timeout=timeout, stall=stall, what=self.describe())
 
-    def open_stream(self, *, timeout: float) -> StreamChannel:
-        return SSHStream(self.argv(), timeout=timeout, what=self.describe())
+    def open_stream(self, *, timeout: float, stall: float | None = None) -> StreamChannel:
+        return SSHStream(self.argv(), timeout=timeout, stall=stall, what=self.describe())
 
 
 class SSHStream:
-    """One ssh session used as a raw byte stream, with an inactivity timeout."""
+    """One ssh session used as a raw byte stream, with an inactivity timeout.
 
-    def __init__(self, argv: list[str], *, timeout: float, what: str) -> None:
+    ``timeout`` limits any silence.  With ``stall`` (downloads) it only limits the wait
+    for the first byte, and ``stall`` applies from then on.
+    """
+
+    def __init__(
+        self, argv: list[str], *, timeout: float, what: str, stall: float | None = None
+    ) -> None:
         self.what = what
         self.timeout = timeout
+        self.stall = stall
+        self.started = False  # the first byte arrived
         try:
             self.proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                bufsize=65536,
                 start_new_session=True,
             )
         except OSError as exc:
@@ -229,12 +276,20 @@ class SSHStream:
                 self.err.append(chunk)
 
     def _check_timeout(self) -> None:
-        if self.watchdog.expired:
-            raise TransportError(
-                f"no progress for {self.timeout:.0f}s talking to {self.what}",
-                maybe_sent=True,
-                code="timeout",
+        if not self.watchdog.expired:
+            return
+        if self.stall is not None:
+            raise _silence_error(
+                self.what,
+                first_byte=not self.started,
+                seconds=self.watchdog.timeout,
+                hint=RESUME_HINT,
             )
+        raise TransportError(
+            f"no progress for {self.timeout:.0f}s talking to {self.what}",
+            maybe_sent=True,
+            code="timeout",
+        )
 
     def write(self, data: bytes) -> None:
         assert self.proc.stdin is not None
@@ -266,25 +321,53 @@ class SSHStream:
                 code="ssh_failed",
             )
 
+    def _peek(self) -> bytes:
+        """Wait for data without consuming it; every arrival counts as activity."""
+        assert self.proc.stdout is not None
+        # The timer runs only while we wait for the server, not while the caller is
+        # busy with the previous chunk.
+        self.watchdog.touch()
+        data = self.proc.stdout.peek(1)  # type: ignore[attr-defined]
+        if data and not self.started:
+            self.started = True
+            if self.stall is not None:
+                self.watchdog.timeout = self.stall
+        if self.stall is not None:
+            self.watchdog.pause()
+        else:
+            self.watchdog.touch()
+        return bytes(data)
+
     def readline(self, limit: int) -> bytes:
         assert self.proc.stdout is not None
-        line = self.proc.stdout.readline(limit + 1)
-        self.watchdog.touch()
-        if not line:
-            self._eof()
-        if len(line) > limit:
-            raise TransportError(
-                f"{self.what} sent an oversized response", maybe_sent=True, code="protocol_error"
-            )
-        return line
+        line = bytearray()
+        while not line.endswith(b"\n"):
+            data = self._peek()
+            if not data:
+                if not line:
+                    self._eof()
+                self._check_timeout()
+                break
+            end = data.find(b"\n")
+            line += self.proc.stdout.read(end + 1 if end >= 0 else len(data))
+            if len(line) > limit:
+                raise TransportError(
+                    f"{self.what} sent an oversized response",
+                    maybe_sent=True,
+                    code="protocol_error",
+                )
+        return bytes(line)
 
     def read(self, n: int) -> bytes:
         assert self.proc.stdout is not None
-        data = self.proc.stdout.read(n)
-        self.watchdog.touch()
-        if len(data) < n:
-            self._check_timeout()
-        return data
+        if not self._peek():
+            self._eof()
+            return b""
+        return self.proc.stdout.read1(n)  # type: ignore[attr-defined]
+
+    def abort(self) -> None:
+        self.proc.kill()
+        self.close()
 
     def close(self) -> None:
         self.watchdog.stop()
@@ -302,7 +385,12 @@ class SSHStream:
         self._stderr.join(timeout=1)
 
 
-def run_bounded(argv: list[str], payload: bytes, *, timeout: float, what: str) -> bytes:
+def run_bounded(
+    argv: list[str], payload: bytes, *, timeout: float, what: str, stall: float | None = None
+) -> bytes:
+    """Run one request.  ``timeout`` is a wall-clock limit for the whole exchange; with
+    ``stall`` it only limits the wait for the first byte, and ``stall`` any silence after it.
+    """
     try:
         proc = subprocess.Popen(
             argv,
@@ -319,13 +407,16 @@ def run_bounded(argv: list[str], payload: bytes, *, timeout: float, what: str) -
     out: list[bytes] = []
     err: list[bytes] = []
     overflow: list[str] = []
+    last_data: list[float] = []  # when stdout last produced something
 
     def reader(stream: Any, sink: list[bytes], cap: int, label: str) -> None:
         total = 0
         while True:
-            chunk = stream.read(65536)
+            chunk = stream.read1(65536)
             if not chunk:
                 break
+            if label == "stdout":
+                last_data[:] = [time.monotonic()]
             total += len(chunk)
             if total > cap:
                 overflow.append(label)
@@ -357,21 +448,35 @@ def run_bounded(argv: list[str], payload: bytes, *, timeout: float, what: str) -
     ]
     for t in threads:
         t.start()
-    deadline = time.monotonic() + timeout
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    begin = time.monotonic()
+
+    def deadline() -> float:
+        if stall is not None and last_data:
+            return last_data[0] + stall
+        return begin + timeout
+
+    while True:
+        try:
+            proc.wait(timeout=min(0.5, max(0.01, deadline() - time.monotonic())))
+            break
+        except subprocess.TimeoutExpired:
+            if time.monotonic() < deadline():
+                continue
         proc.kill()
         proc.wait()
         for t in threads:
             t.join(timeout=2)
+        if stall is not None:
+            raise _silence_error(
+                what, first_byte=not last_data, seconds=stall if last_data else timeout
+            )
         raise TransportError(
             f"timed out after {timeout:.0f}s talking to {what}",
             maybe_sent=True,
             code="timeout",
-        ) from None
+        )
     for t in threads:
-        t.join(timeout=max(0.1, deadline - time.monotonic()))
+        t.join(timeout=max(2.0 if stall is not None else 0.1, deadline() - time.monotonic()))
     if overflow:
         raise TransportError(
             f"{what} produced more {overflow[0]} than allowed",
@@ -417,7 +522,7 @@ class LocalTransport:
     def describe(self) -> str:
         return "local (in-process)"
 
-    def call(self, payload: bytes, *, timeout: float) -> bytes:
+    def call(self, payload: bytes, *, timeout: float, stall: float | None = None) -> bytes:
         from offgit.server.rpc import handle_request_bytes
 
         doc = loads_strict(payload)
@@ -429,7 +534,7 @@ class LocalTransport:
             resp = self.after_response(doc, resp)
         return resp
 
-    def open_stream(self, *, timeout: float) -> StreamChannel:
+    def open_stream(self, *, timeout: float, stall: float | None = None) -> StreamChannel:
         return LocalStream(self)
 
 
@@ -445,7 +550,7 @@ class LocalStream:
         srv_in = os.fdopen(r1, "rb")
         srv_out = os.fdopen(w2, "wb")
         self._w: IO[bytes] = os.fdopen(w1, "wb")
-        self._r: IO[bytes] = os.fdopen(r2, "rb")
+        self._r = os.fdopen(r2, "rb")
         self._header = b""
         self._header_done = False
 
@@ -484,7 +589,7 @@ class LocalStream:
         return self._r.readline(limit + 1)
 
     def read(self, n: int) -> bytes:
-        return self._r.read(n)
+        return self._r.read1(n)
 
     def close(self) -> None:
         for f in (self._w, self._r):
@@ -492,18 +597,29 @@ class LocalStream:
                 f.close()
         self._thread.join(timeout=30)
 
+    def abort(self) -> None:
+        self.close()
 
-# The server may go quiet for minutes inside a stream (re-hashing a large partial
-# upload before resuming it, fsyncing a huge file); dead links are still caught
+
+# The server may go quiet for minutes inside an upload (re-hashing a large partial
+# file before resuming it, fsyncing a huge one); dead links are still caught
 # quickly by ssh's ServerAlive probes.
 STREAM_IDLE_SECONDS = 1800.0
 
 
 class RpcClient:
-    def __init__(self, transport: Transport, *, device: str, timeout: float = 120.0) -> None:
+    def __init__(
+        self,
+        transport: Transport,
+        *,
+        device: str,
+        timeout: float = float(DEFAULT_OPERATION_TIMEOUT),
+        stall_timeout: float = float(DEFAULT_STALL_TIMEOUT),
+    ) -> None:
         self.transport = transport
         self.device = device
         self.timeout = timeout
+        self.stall_timeout = stall_timeout
         self.last_server: dict[str, Any] | None = None
         self.bytes_sent = 0
         self.bytes_received = 0
@@ -523,7 +639,8 @@ class RpcClient:
         if len(payload) > MAX_MESSAGE_BYTES:
             raise ProtocolError("request exceeds the 64 MiB message cap", code="message_too_large")
         self.bytes_sent += len(payload)
-        raw = self.transport.call(payload, timeout=self.timeout)
+        stall = self.stall_timeout if request["operation"] in READ_OPERATIONS else None
+        raw = self.transport.call(payload, timeout=self.timeout, stall=stall)
         self.bytes_received += len(raw)
         return self._result(self._parse(raw, request["request_id"]))
 
@@ -589,7 +706,7 @@ class RpcClient:
         """``blob_get``: feed each blob's bytes from its offset to ``sink(sha256, chunk)``."""
         request = self.build("blob_get", project=project, blobs=blobs)
         header = dumps(request)
-        channel = self.transport.open_stream(timeout=max(self.timeout, STREAM_IDLE_SECONDS))
+        channel = self.transport.open_stream(timeout=self.timeout, stall=self.stall_timeout)
         try:
             try:
                 channel.write(header)
@@ -618,7 +735,7 @@ class RpcClient:
                     raise TransportError("server sent an invalid download header", maybe_sent=False)
                 left = length
                 while left:
-                    chunk = channel.read(min(1 << 20, left))
+                    chunk = channel.read(min(sizes.CHUNK_BYTES, left))
                     if not chunk:
                         raise TransportError(
                             "connection closed during download; re-run to resume",
@@ -627,6 +744,8 @@ class RpcClient:
                     self.bytes_received += len(chunk)
                     left -= len(chunk)
                     sink(e["sha256"], chunk)
-            return entries
-        finally:
-            channel.close()
+        except BaseException:
+            channel.abort()  # nothing more to learn from this session, and it may be stuck
+            raise
+        channel.close()
+        return entries

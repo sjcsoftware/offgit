@@ -22,6 +22,7 @@ from offgit.errors import ConfigError
 DEFAULT_SERVER_BINARY = "/opt/offgit/venv/bin/offgitd"
 DEFAULT_CONNECT_TIMEOUT = 10
 DEFAULT_OPERATION_TIMEOUT = 120
+DEFAULT_STALL_TIMEOUT = 60
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,252}$")
 _USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
@@ -96,6 +97,7 @@ class ServerConfig:
     connect_timeout: int = DEFAULT_CONNECT_TIMEOUT
     operation_timeout: int = DEFAULT_OPERATION_TIMEOUT
     server_binary: str = DEFAULT_SERVER_BINARY
+    stall_timeout: int = DEFAULT_STALL_TIMEOUT
 
     def validate(self) -> None:
         validate_host(self.host)
@@ -105,7 +107,7 @@ class ServerConfig:
             validate_port(self.port)
         if self.identity_file is not None:
             validate_identity(self.identity_file)
-        for name in ("connect_timeout", "operation_timeout"):
+        for name in ("connect_timeout", "operation_timeout", "stall_timeout"):
             val = getattr(self, name)
             if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= 3600:
                 raise ConfigError(f"Invalid {name} {val!r} (1..3600 seconds)")
@@ -154,6 +156,7 @@ class Config:
                 "identity_file": self.server.identity_file,
                 "connect_timeout": self.server.connect_timeout,
                 "operation_timeout": self.server.operation_timeout,
+                "stall_timeout": self.server.stall_timeout,
                 "server_binary": self.server.server_binary,
             }
         return {
@@ -173,6 +176,7 @@ _ALLOWED_SERVER = {
     "identity_file",
     "connect_timeout",
     "operation_timeout",
+    "stall_timeout",
     "server_binary",
 }
 _ALLOWED_CLIENT = {"default_remote", "device_name"}
@@ -234,6 +238,9 @@ def dump_config(cfg: Config) -> str:
             lines.append(f"identity_file = {_toml_str(s.identity_file)}")
         lines.append(f"connect_timeout = {int(s.connect_timeout)}")
         lines.append(f"operation_timeout = {int(s.operation_timeout)}")
+        if s.stall_timeout != DEFAULT_STALL_TIMEOUT:
+            # clients before 0.1.7 reject a config that contains this key
+            lines.append(f"stall_timeout = {int(s.stall_timeout)}")
         lines.append(f"server_binary = {_toml_str(s.server_binary)}")
         lines.append("")
     lines.append("[client]")

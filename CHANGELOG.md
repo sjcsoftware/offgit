@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.7 — 2026-12-26
+
+- **Progress during `pull` and `sync`.** On a terminal, one live line on stderr shows percent,
+  bytes, speed and ETA. Nothing is drawn with `--json`, `--quiet` or when stderr is redirected.
+- **Slow downloads no longer time out.** While data arrives, however slowly, nothing cuts it off.
+  offgit gives up after 60 s without a single byte (`no data received for 60s from HOST`), or
+  when the server does not start answering within `operation_timeout`. Change the limit with
+  `offgit configure --stall-timeout SECONDS`. Clients before 0.1.7 reject a config that sets
+  `stall_timeout`, so it is written only when it isn't 60. Upload timeouts are unchanged.
+- **Every pull resumes.** `pull` and `sync` now stream small files too, instead of receiving up
+  to 16 MiB in one response that had to start over after an interruption. This also saves the
+  one-third base64 overhead. A dropped connection is retried up to twice, visibly; a stalled one
+  stops at once, and running the command again continues where it stopped.
+- **`offgit diff --stat [PATH...]`** lists what the server has that this machine lacks (`new`,
+  `changed`, `conflict`) with sizes and totals. It downloads no file contents.
+- **`offgit pull PATH...`** pulls only the given files, directories or quoted globs, and
+  **`offgit pull --select`** shows the same list and asks. Everything else stays as it is, and a
+  conflict or unsafe file outside the selection no longer blocks the pull. `--json` gains
+  `left_out`.
+- Fix: a download of several hundred files kept one open file for each, which could exceed the
+  macOS default limit of 256.
+- Fix: if several files of one download failed verification, each re-run stopped at the next one.
+- Fix: Ctrl-C at a confirmation prompt reported an unexpected error.
+- Only clients need this release; it works with a 0.1.5 or 0.1.6 server. `offgitd` is
+  released with the same version number but unchanged.
+
 ## 0.1.6 — 2026-12-09
 
 - **`offgit add -r DIR [DIR...]`** (`--dir`) registers every file under a directory that Git

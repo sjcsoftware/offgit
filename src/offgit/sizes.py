@@ -29,3 +29,16 @@ def human_bytes(n: int) -> str:
             return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{n} B"  # pragma: no cover
+
+
+def si_bytes(n: float, *, unit_for: float | None = None, with_unit: bool = True) -> str:
+    """Decimal size (``3.2 MB``); ``unit_for`` picks the unit that suits another value."""
+    units = ("B", "kB", "MB", "GB", "TB")
+    ref = float(n if unit_for is None else unit_for)
+    i = 0
+    while i < len(units) - 1 and ref >= (1000 if i == 0 else 999.95):
+        ref /= 1000
+        i += 1
+    value = n / 1000**i
+    text = f"{int(value)}" if i == 0 else f"{value:.1f}"
+    return f"{text} {units[i]}" if with_unit else text

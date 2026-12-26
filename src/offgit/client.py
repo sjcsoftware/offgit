@@ -13,9 +13,9 @@ import shutil
 import stat
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from offgit import gitrepo, sizes
 from offgit.config import Config
@@ -36,7 +36,7 @@ from offgit.errors import (
 from offgit.hashing import sha256_hex, short
 from offgit.identity import ProjectIdentity, identity_from_url, redact_url
 from offgit.local_state import FileBase, LocalStore, State, utcnow
-from offgit.output import Report
+from offgit.output import Report, listing_summary
 from offgit.paths import (
     Root,
     check_collisions,
@@ -45,6 +45,7 @@ from offgit.paths import (
     normalize_user_path,
     validate_rel_path,
 )
+from offgit.progress import Progress
 from offgit.protocol import (
     DEFAULT_LIMITS,
     HARD_LIMITS,
@@ -53,10 +54,36 @@ from offgit.protocol import (
     validate_manifest_entries,
 )
 from offgit.reconcile import FileStatus, Kind, Observation, Plan, Remote, classify, make_plan
-from offgit.transport import RemoteError, RpcClient, SSHTransport, Transport, TransportError
+from offgit.selection import Listing, resolve_patterns
+from offgit.transport import (
+    RESUME_HINT,
+    RemoteError,
+    RpcClient,
+    SSHTransport,
+    StallError,
+    Transport,
+    TransportError,
+)
 
 MAX_CAS_ATTEMPTS = 3
+DOWNLOAD_ATTEMPTS = 3
 Confirm = Callable[[str], bool]
+# Why these paths cannot be pulled as they are, or None.
+Problem = Callable[[set[str]], str | None]
+
+
+@dataclass
+class Offer:
+    """What ``pull --select`` shows the user."""
+
+    listing: Listing
+    problem: Problem
+    replaces: list[str]  # --prefer-remote files whose local version would be replaced
+    notice: str | None = None  # why the list is shown again
+
+
+# Asks the user which files to pull (and to confirm); None cancels.
+Choose = Callable[[Offer], set[str] | None]
 
 
 # ---------------------------------------------------------------------------
@@ -73,6 +100,7 @@ class Context:
     rpc: RpcClient
     server_label: str
     started: float
+    progress: Progress = field(default_factory=Progress)
 
     def report(self, command: str) -> Report:
         return Report(command=command, repository=self.identity.canonical, server=self.server_label)
@@ -82,7 +110,12 @@ def make_rpc(cfg: Config, transport: Transport | None = None) -> tuple[RpcClient
     server = cfg.require_server()
     transport = transport or SSHTransport(server)
     return (
-        RpcClient(transport, device=cfg.device_name, timeout=float(server.operation_timeout)),
+        RpcClient(
+            transport,
+            device=cfg.device_name,
+            timeout=float(server.operation_timeout),
+            stall_timeout=float(server.stall_timeout),
+        ),
         transport.describe(),
     )
 
@@ -447,7 +480,27 @@ Content = bytes | Path
 def fetch_contents(
     ctx: Context, view: RemoteView, statuses: list[FileStatus]
 ) -> dict[str, Content]:
-    """Verified server content per path: bytes, or a staged file for streamed blobs."""
+    """Verified server content per path, as staged files (used by ``pull`` and ``sync``).
+
+    Everything is streamed with ``blob_get``: progress is exact and an interrupted download
+    resumes, neither of which the inline ``fetch`` response allows.
+    """
+    if not statuses:
+        return {}
+    ctx.progress.status("Connecting…")
+    # A fetch of no paths carries no content; it fails with revision_changed if the project
+    # moved on since it was planned.
+    res = ctx.rpc.call("fetch", project=_project(ctx), expected_revision=view.revision, paths=[])
+    if res.get("revision") != view.revision:
+        raise TransportError("server returned a different revision than pinned", maybe_sent=False)
+    staged = download_blobs(ctx, {s.remote or "": s.remote_size or 0 for s in statuses})
+    return {s.path: staged[s.remote or ""] for s in statuses}
+
+
+def fetch_for_diff(
+    ctx: Context, view: RemoteView, statuses: list[FileStatus]
+) -> dict[str, Content]:
+    """Like :func:`fetch_contents`, but small files stay in memory and never touch the disk."""
     if not statuses:
         return {}
     res = ctx.rpc.call(
@@ -519,6 +572,40 @@ def discard_staged(contents: dict[str, Content]) -> None:
             c.unlink(missing_ok=True)
 
 
+class _PartWriter:
+    """Appends streamed bytes to ``<sha>.part`` files.
+
+    Blobs arrive one after another, so only one file is open at a time: a batch can hold
+    more blobs than a process may open files (256 by default on macOS).
+    """
+
+    def __init__(self, staging: Path, progress: Progress) -> None:
+        self.staging = staging
+        self.progress = progress
+        self.sha: str | None = None
+        self.fh: IO[bytes] | None = None
+
+    def write(self, sha: str, chunk: bytes) -> None:
+        if sha != self.sha or self.fh is None:
+            self.close()
+            fd = os.open(
+                self.staging / f"{sha}.part",
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            self.fh = os.fdopen(fd, "ab")
+            self.sha = sha
+        self.fh.write(chunk)
+        self.progress.received(len(chunk))
+
+    def close(self) -> None:
+        fh, self.fh, self.sha = self.fh, None, None
+        if fh is not None:
+            with fh:
+                fh.flush()
+                os.fsync(fh.fileno())
+
+
 def download_blobs(ctx: Context, wanted: dict[str, int]) -> dict[str, Path]:
     """Stream blobs into the Git-private staging folder; resumable and verified.
 
@@ -549,49 +636,48 @@ def download_blobs(ctx: Context, wanted: dict[str, int]) -> dict[str, Path]:
             f"{sizes.human_bytes(free)} is free; nothing was written",
             code="insufficient_space",
         )
+    ctx.progress.start(sum(wanted.values()), sum(wanted.values()) - needed)
     last: OffgitError | None = None
-    for _attempt in range(3):
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         if not todo:
             return out
         try:
             for batch in _batches(list(todo), wanted):
-                handles: dict[str, Any] = {}
-
-                def sink(sha: str, chunk: bytes, handles: dict[str, Any] = handles) -> None:
-                    fh = handles.get(sha)
-                    if fh is None:
-                        fd = os.open(
-                            staging / f"{sha}.part",
-                            os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
-                            0o600,
-                        )
-                        fh = handles[sha] = os.fdopen(fd, "ab")
-                    fh.write(chunk)
-
+                writer = _PartWriter(staging, ctx.progress)
                 try:
                     ctx.rpc.download(
-                        _project(ctx), [{"sha256": s, "offset": todo[s]} for s in batch], sink
+                        _project(ctx),
+                        [{"sha256": s, "offset": todo[s]} for s in batch],
+                        writer.write,
                     )
                 finally:
-                    for fh in handles.values():
-                        fh.flush()
-                        os.fsync(fh.fileno())
-                        fh.close()
+                    writer.close()
+                bad = False
                 for sha in batch:
                     part = staging / f"{sha}.part"
                     if not part.exists():  # zero-length blob: nothing was streamed
                         part.touch(mode=0o600)
                     if hash_path(part) != (sha, wanted[sha]):
                         part.unlink()
-                        raise OffgitError(
-                            "downloaded content failed verification; nothing was written",
-                            code="integrity_error",
-                        )
+                        bad = True  # check the rest first, so no bad part is resumed later
+                        continue
                     os.replace(part, staging / sha)
                     out[sha] = staging / sha
                     del todo[sha]
+                if bad:
+                    raise OffgitError(
+                        "downloaded content failed verification; nothing was written",
+                        code="integrity_error",
+                    )
+        except StallError:
+            raise  # waiting through more silent periods would only look like a hang
         except TransportError as exc:
             last = exc
+            exc.hint = exc.hint or RESUME_HINT
+            if attempt < DOWNLOAD_ATTEMPTS:
+                ctx.progress.status(
+                    f"Connection lost; retrying ({attempt + 1}/{DOWNLOAD_ATTEMPTS})…"
+                )
             for sha in todo:
                 part = staging / f"{sha}.part"
                 todo[sha] = part.stat().st_size if part.is_file() else 0
@@ -1334,10 +1420,131 @@ def cmd_pull(
     prefer_remote: list[str] | None = None,
     yes: bool = False,
     confirm: Confirm | None = None,
+    paths: list[str] | None = None,
+    choose: Choose | None = None,
 ) -> Report:
+    """Pull everything, only ``paths`` (files, directories, globs), or what ``choose`` returns."""
+    if choose is not None:
+        if paths:
+            raise UsageError("Use either --select or PATH..., not both", code="usage_error")
+        return _pull_chosen(ctx, choose, dry_run=dry_run, prefer_remote=prefer_remote)
+    select: Select | None = None
+    if paths:
+        patterns = list(paths)
+
+        def by_pattern(statuses: list[FileStatus]) -> set[str]:
+            return resolve_patterns(patterns, [s.path for s in statuses])
+
+        select = by_pattern
     return _pull_or_sync(
-        ctx, "pull", dry_run=dry_run, prefer_remote=prefer_remote, yes=yes, confirm=confirm
+        ctx,
+        "pull",
+        dry_run=dry_run,
+        prefer_remote=prefer_remote,
+        yes=yes,
+        confirm=confirm,
+        select=select,
     )
+
+
+# Picks the paths to pull out of a fresh plan; called again whenever offgit re-plans.
+Select = Callable[[list[FileStatus]], set[str]]
+
+
+class SelectionChanged(Exception):
+    """A file the user selected is no longer what they were shown."""
+
+    def __init__(self, paths: list[str]) -> None:
+        super().__init__(", ".join(paths))
+        self.paths = paths
+
+
+def _pull_chosen(
+    ctx: Context, choose: Choose, *, dry_run: bool, prefer_remote: list[str] | None
+) -> Report:
+    """Show, ask, then pull.  The worktree lock is not held while the user decides, so the
+    choice is compared with a fresh plan afterwards and asked again if it no longer holds."""
+    report = ctx.report("pull")
+    forced = {normalize_user_path(p) for p in (prefer_remote or [])}
+    notice: str | None = None
+    while True:
+        ctx.progress.status("Connecting…")
+        # Pending work is only recovered (and reported) under the lock, below.
+        state, view = _prepare(ctx, mutate=False, report=ctx.report("pull"))
+        statuses, obs = compute_statuses(ctx, state, view)
+        if forced:
+            _validate_resolution(statuses, forced)
+        listing = Listing.build(statuses, obs)
+        if not listing.changes:
+            return _finish(_nothing_to_pull(report, listing, view, notice), ctx)
+
+        def problem(paths: set[str], listing: Listing = listing) -> str | None:
+            conflicts = [c.path for c in listing.having("conflict") if c.path in paths - forced]
+            unsafe = [c for c in listing.having("unsafe") if c.path in paths]
+            if conflicts:
+                return (
+                    f"In conflict: {_some(conflicts)}. Leave out, or cancel and add "
+                    "--prefer-remote FILE to take the server copy"
+                )
+            if unsafe:
+                return f"Unsafe: {_some([f'{c.path} ({c.detail})' for c in unsafe])}. Leave out"
+            if forced - paths:
+                return f"--prefer-remote {_some(sorted(forced - paths))} must be selected too"
+            return None
+
+        ctx.progress.clear()
+        picked = choose(Offer(listing, problem, sorted(forced), notice))
+        if picked is None:
+            raise UsageError("Cancelled; nothing changed", code="aborted")
+        shown = {s.path: (s.kind, s.remote, s.local) for s in statuses}
+
+        def recheck(
+            fresh: list[FileStatus],
+            picked: set[str] = picked,
+            shown: dict[str, tuple[Kind, str | None, str | None]] = shown,
+        ) -> set[str]:
+            now = {s.path: (s.kind, s.remote, s.local) for s in fresh}
+            changed = sorted(p for p in picked if now.get(p) != shown[p])
+            if changed:
+                raise SelectionChanged(changed)
+            return picked
+
+        try:
+            return _pull_or_sync(
+                ctx,
+                "pull",
+                dry_run=dry_run,
+                prefer_remote=prefer_remote,
+                yes=True,  # confirmed together with the selection
+                select=recheck,
+                report=report,
+            )
+        except SelectionChanged as exc:
+            notice = f"Changed since the list was shown: {_some(exc.paths)}. Please choose again"
+
+
+def _some(names: list[str], limit: int = 5) -> str:
+    more = len(names) - limit
+    return ", ".join(names[:limit]) + (f" and {more} more" if more > 0 else "")
+
+
+def _nothing_to_pull(
+    report: Report, listing: Listing, view: RemoteView, notice: str | None
+) -> Report:
+    if notice:
+        report.warnings.append(notice)
+    for c in listing.others:
+        text, style = _KIND_TEXT[Kind(c.state)]
+        report.add(c.path, text + (f": {c.detail}" if c.detail else ""), style, state=c.state)
+    report.summary = f"Nothing to pull · revision {view.revision}"
+    report.data.update(
+        {
+            "revision": view.revision,
+            "downloaded": [],
+            "fully_synchronized": not listing.others,
+        }
+    )
+    return report
 
 
 def cmd_sync(
@@ -1364,21 +1571,38 @@ def _pull_or_sync(
     prefer_remote: list[str] | None = None,
     yes: bool = False,
     confirm: Confirm | None = None,
+    select: Select | None = None,
+    report: Report | None = None,
 ) -> Report:
-    report = ctx.report(direction)
+    report = report or ctx.report(direction)
     forced = {normalize_user_path(p) for p in (prefer_remote or [])}
     lock = _NullLock() if dry_run else ctx.local.lock()
     with lock:
         for _attempt in range(MAX_CAS_ATTEMPTS):
+            ctx.progress.status("Connecting…")
             state, view = _prepare(ctx, mutate=not dry_run, report=report)
+            ctx.progress.status("Checking local files…")
             statuses, obs = compute_statuses(ctx, state, view)
+            chosen = {s.path for s in statuses} if select is None else select(statuses)
             if forced:
                 _validate_resolution(statuses, forced)
+                if forced - chosen:
+                    raise UsageError(
+                        f"--prefer-remote {', '.join(sorted(forced - chosen))} is not part of "
+                        "the selection",
+                        code="not_selected",
+                    )
+            # Unselected files take no part in the plan: they cannot block it, and neither
+            # they nor their recorded base are touched.
+            rest = [s for s in statuses if s.path not in chosen]
+            statuses = [s for s in statuses if s.path in chosen]
             plan = make_plan(statuses, direction=direction, prefer_remote=forced)
             if plan.blocked:
                 return _finish(report_blocked(report, plan, direction), ctx)
             if dry_run:
-                return _finish(_describe_plan(report, plan, view, direction, dry_run=True), ctx)
+                return _finish(
+                    _describe_plan(report, plan, view, direction, dry_run=True, rest=rest), ctx
+                )
             if plan.forced:
                 _require_confirm(
                     confirm,
@@ -1391,7 +1615,8 @@ def _pull_or_sync(
             try:
                 contents = fetch_contents(ctx, view, plan.downloads)
             except RemoteError as exc:
-                if exc.code == "revision_changed":
+                # blob_pruned: a newer version replaced a large file while we were asking for it
+                if exc.code in ("revision_changed", "blob_pruned"):
                     report.warnings.append("Server changed during " + direction + "; re-planning")
                     continue
                 raise
@@ -1405,6 +1630,7 @@ def _pull_or_sync(
                 _confirm_large(
                     view, _upload_changes(view, obs, plan), new_paths=0, yes=yes, confirm=confirm
                 )
+                ctx.progress.status("Uploading…")
                 run_upload(ctx, upload)
                 req = ctx.rpc.build(
                     "push",
@@ -1429,6 +1655,7 @@ def _pull_or_sync(
                         continue
                     raise
             ctx.local.save(state)
+            ctx.progress.status("Writing files…")
             try:
                 apply_downloads(
                     ctx,
@@ -1449,7 +1676,9 @@ def _pull_or_sync(
                         hint=exc.hint or "Run 'offgit status'",
                     ) from exc
                 raise
-            return _finish(_describe_plan(report, plan, view, direction, result=result), ctx)
+            return _finish(
+                _describe_plan(report, plan, view, direction, result=result, rest=rest), ctx
+            )
     raise ConflictError(
         f"Server kept changing during {direction}; nothing was written",
         code="stale_revision",
@@ -1473,7 +1702,9 @@ def _describe_plan(
     *,
     dry_run: bool = False,
     result: dict[str, Any] | None = None,
+    rest: list[FileStatus] | None = None,
 ) -> Report:
+    """``rest`` holds the files outside an explicit selection (``pull PATH`` / ``--select``)."""
     would = "would " if dry_run else ""
     up_ok = set()
     if result is not None:
@@ -1514,7 +1745,15 @@ def _describe_plan(
             report.add(s.path, _KIND_TEXT[s.kind][0], "warn", state=s.kind.value)
     n_up = len(plan.uploads)
     n_down = len(plan.downloads)
-    incomplete = bool(plan.skipped or plan.unregistered)
+    rest = rest or []
+    left_out = [
+        s.path
+        for s in rest
+        if s.kind in (Kind.MISSING, Kind.REMOTE_AHEAD, Kind.CONFLICT, Kind.UNSAFE)
+    ]
+    incomplete = bool(
+        plan.skipped or plan.unregistered or any(s.kind is not Kind.IN_SYNC for s in rest)
+    )
     report.data.update(
         {
             "dry_run": dry_run,
@@ -1525,6 +1764,7 @@ def _describe_plan(
             "planned_downloads": [s.path for s in plan.downloads],
             "skipped": [s.path for s in plan.skipped],
             "unchanged": [s.path for s in plan.statuses if s.kind is Kind.IN_SYNC],
+            "left_out": left_out,
             "fully_synchronized": not incomplete,
         }
     )
@@ -1546,11 +1786,18 @@ def _describe_plan(
             parts.append(f"revision {rev_after}")
     if plan.skipped:
         parts.append(f"{len(plan.skipped)} skipped")
+    if left_out:
+        parts.append(f"{len(left_out)} left out")
+        report.notes.append(
+            f"{len(left_out)} file{'s' if len(left_out) != 1 else ''} outside the selection "
+            "left as they were (offgit diff --stat lists them)"
+        )
     report.summary = " · ".join(parts)
     if not dry_run:
         if incomplete:
             report.summary_style = "warn"
-            report.notes.append("Not fully synchronized: see skipped files above")
+            if plan.skipped or plan.unregistered:
+                report.notes.append("Not fully synchronized: see skipped files above")
         else:
             report.summary_style = "ok"
     if not dry_run and direction in ("push", "sync") and result is not None:
@@ -1798,6 +2045,37 @@ def cmd_remove(ctx: Context, files: list[str], *, yes: bool, confirm: Confirm | 
     raise ConflictError("Server kept changing; nothing was removed", code="stale_revision")
 
 
+def cmd_diff_stat(ctx: Context, files: list[str]) -> Report:
+    """List what a pull would bring, from the manifest alone (no content is requested)."""
+    report = ctx.report("diff")
+    state, view = _prepare(ctx, mutate=False, report=report)
+    statuses, obs = compute_statuses(ctx, state, view)
+    if files:
+        chosen = resolve_patterns(files, [s.path for s in statuses])
+        statuses = [s for s in statuses if s.path in chosen]
+    listing = Listing.build(statuses, obs)
+    for number, c in enumerate(listing.changes, 1):
+        report.add(
+            c.path,
+            c.state,
+            "error" if c.state == "conflict" else "warn",
+            number=number,
+            **{k: v for k, v in c.to_dict().items() if k != "path"},
+        )
+    totals = listing.totals()
+    for state_name in ("local_ahead", "unsafe"):
+        report.data[state_name] = [c.to_dict() for c in listing.having(state_name)]
+    report.data["unregistered"] = [
+        c.to_dict() for c in listing.others if c.state.startswith("unregistered")
+    ]
+    report.data["totals"] = totals
+    report.data["revision"] = view.revision
+    report.listing = listing
+    report.summary = listing_summary(listing)
+    report.summary_style = "warn" if listing.changes or listing.having("unsafe") else "ok"
+    return _finish(report, ctx)
+
+
 def cmd_diff(ctx: Context, files: list[str]) -> Report:
     report = ctx.report("diff")
     state = ctx.local.load()
@@ -1830,7 +2108,7 @@ def cmd_diff(ctx: Context, files: list[str]) -> Report:
         for p in differing
         if p not in too_large
     ]
-    contents = fetch_contents(ctx, view, statuses)
+    contents = fetch_for_diff(ctx, view, statuses)
     try:
         remote_bytes = {
             p: c.read_bytes() if isinstance(c, Path) else c for p, c in contents.items()

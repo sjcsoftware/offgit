@@ -4,11 +4,18 @@ in-process transport, and a fake ``ssh`` executable that launches the real
 
 from __future__ import annotations
 
+import fcntl
 import os
+import pty
+import re
+import select
+import signal
 import stat
 import subprocess
 import sys
+import termios
 import textwrap
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -191,3 +198,44 @@ def write_offgitd(directory: Path) -> Path:
     )
     path.chmod(0o755)
     return path
+
+
+def _own_terminal() -> None:
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)  # so that Ctrl-C becomes a signal
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # may be ignored by our parent
+
+
+class Terminal:
+    """offgit with all three streams on a pseudo-terminal."""
+
+    def __init__(self, cwd: Path, *args: str) -> None:
+        self.master, slave = pty.openpty()
+        env = dict(os.environ, TERM="xterm-256color", COLUMNS="100", LINES="40")
+        self.proc = subprocess.Popen(
+            [*offgit_bin(), *args], cwd=cwd, stdin=slave, stdout=slave, stderr=slave, env=env,
+            start_new_session=True,
+            preexec_fn=_own_terminal,  # noqa: PLW1509 - no threads here
+        )  # fmt: skip
+        os.close(slave)
+        self.text = ""
+
+    def expect(self, wanted: str) -> None:
+        end = time.monotonic() + 15
+        while wanted not in self.text:
+            assert time.monotonic() < end, self.text
+            if select.select([self.master], [], [], 0.5)[0]:
+                try:
+                    raw = os.read(self.master, 65536).decode()
+                except OSError:
+                    raw = ""
+                assert raw, f"ended without {wanted!r}: {self.text}"
+                self.text += re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw)
+
+    def send(self, line: str) -> None:
+        self.text = ""
+        os.write(self.master, line.encode())
+
+    def close(self) -> int:
+        code = self.proc.wait(timeout=30)
+        os.close(self.master)
+        return code
