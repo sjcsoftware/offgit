@@ -10,12 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from offgit.client import cmd_init, cmd_pull, cmd_push, cmd_status
+from offgit.client import cmd_diff, cmd_init, cmd_pull, cmd_push, cmd_status
 from offgit.errors import EXIT_CONNECTIVITY, OffgitError, PartialError
 from offgit.hashing import sha256_hex
 from offgit.identity import project_key
 from offgit.local_state import LocalStore
 from offgit.protocol import dumps, encode_b64, loads_strict
+from offgit.server.blobs import BlobStore
 from offgit.server.rpc import handle_request_bytes
 from offgit.server.store import Store
 from offgit.transport import TransportError
@@ -344,7 +345,30 @@ def cmd_status_or_raise(ctx):  # type: ignore[no-untyped-def]
     return rep
 
 
-def test_download_hash_failure_writes_nothing(repos, ctx_for, server) -> None:  # type: ignore[no-untyped-def]
+def test_download_hash_failure_writes_nothing(
+    repos, ctx_for, server, monkeypatch, tmp_path
+) -> None:  # type: ignore[no-untyped-def]
+    a, b = repos
+    real_open = BlobStore.open
+
+    def corrupt(self, sha):  # type: ignore[no-untyped-def]
+        with real_open(self, sha) as fh:
+            size = len(fh.read())
+        evil = tmp_path / f"evil-{sha}"
+        evil.write_bytes(b"x" * size)
+        return open(evil, "rb")
+
+    monkeypatch.setattr(BlobStore, "open", corrupt)
+    with pytest.raises(OffgitError) as ei:
+        cmd_pull(ctx_for(b))
+    assert ei.value.code == "integrity_error"
+    assert not any((b / n).exists() for n in ("AGENTS.md", "PLAN.md", "TASKS.md"))
+    monkeypatch.undo()
+    assert not any((b / ".git/offgit/staging").iterdir())  # nothing corrupt is resumed
+    assert cmd_pull(ctx_for(b)).exit_code == 0
+
+
+def test_diff_verifies_inline_content(repos, ctx_for, server) -> None:  # type: ignore[no-untyped-def]
     a, b = repos
 
     def corrupt(req, resp):  # type: ignore[no-untyped-def]
@@ -355,9 +379,8 @@ def test_download_hash_failure_writes_nothing(repos, ctx_for, server) -> None:  
         return dumps(doc)
 
     with pytest.raises(OffgitError) as ei:
-        cmd_pull(ctx_for(b, transport=server.transport(after_response=corrupt)))
+        cmd_diff(ctx_for(b, transport=server.transport(after_response=corrupt)), [])
     assert ei.value.code == "integrity_error"
-    assert not any((b / n).exists() for n in ("AGENTS.md", "PLAN.md", "TASKS.md"))
 
 
 def test_failure_halfway_through_apply(repos, ctx_for, monkeypatch) -> None:  # type: ignore[no-untyped-def]

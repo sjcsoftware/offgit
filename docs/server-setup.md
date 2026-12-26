@@ -141,8 +141,8 @@ If `id` prints `uid=...`, the key is not restricted, or Tailscale SSH is interce
 connection (step 1). Fix that before using offgit.
 
 `offgit configure` accepts `--port`, `--identity`, `--server-binary` (if installed elsewhere),
-`--connect-timeout`, `--operation-timeout`, `--device-name`, and `--host-alias ALIAS=HOST`. You
-can also use an `~/.ssh/config` alias as `--host` and omit `--user`; offgit respects your OpenSSH
+`--connect-timeout`, `--operation-timeout`, `--stall-timeout`, `--device-name`, and
+`--host-alias ALIAS=HOST`. You can also use an `~/.ssh/config` alias as `--host` and omit `--user`; offgit respects your OpenSSH
 configuration.
 
 ## Upgrades

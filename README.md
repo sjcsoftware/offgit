@@ -88,6 +88,11 @@ offgit pull
 # Day to day
 offgit status
 offgit push
+
+# See what is new on the server, and pull only part of it
+offgit diff --stat                   # sizes only, downloads nothing
+offgit pull docs/ 'results/*.xml'    # files, directories, quoted globs
+offgit pull --select                 # choose from a list
 ```
 
 ## Commands
@@ -96,12 +101,17 @@ offgit push
 |---|---|
 | `init -f FILE…` / `init -r DIR…` | Register the project with ignored files, or every ignored file under a directory. |
 | `push` / `pull` / `sync` | Upload local changes / download server changes / both. `--dry-run` changes nothing. |
+| `pull PATH…` / `pull --select` | Pull only some files, directories or globs; the rest stays as it is. |
+| `diff --stat` | What the server has that this machine lacks, with sizes. Downloads nothing. |
 | `status` / `diff` / `list` | Per-file state, unified diff server → local, and registered files. Read-only. |
 | `add FILE…` / `add -r DIR…` | Register more files, or every new ignored file under a directory. |
 | `remove` | Unregister files for all devices (local files kept). |
 | `history` / `restore FILE -r N` | Revision log, and republish an old version as a new revision. |
 | `push --prefer-local F` / `pull --prefer-remote F` | Resolve a conflict explicitly; the other side's copy is kept. |
 | `rebaseline` | Re-verify after the server was restored from backup. |
+
+`pull` and `sync` show progress on a terminal and resume after an interruption. Slow links never
+time out; offgit gives up after 60 s without any data (`offgit configure --stall-timeout`).
 
 Every command takes `--json`. Exit codes: `0` ok · `2` usage · `3` server unreachable · `4` conflict · `5` partial or recovery needed.
 

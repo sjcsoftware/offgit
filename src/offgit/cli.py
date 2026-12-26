@@ -9,12 +9,17 @@ from dataclasses import dataclass
 from typing import Annotated
 
 import typer
+from rich.markup import escape
 
 from offgit import __version__
 from offgit.client import (
+    Choose,
     Confirm,
+    Context,
+    Offer,
     cmd_add,
     cmd_diff,
+    cmd_diff_stat,
     cmd_doctor,
     cmd_history,
     cmd_init,
@@ -34,6 +39,7 @@ from offgit.config import (
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_OPERATION_TIMEOUT,
     DEFAULT_SERVER_BINARY,
+    DEFAULT_STALL_TIMEOUT,
     Config,
     ServerConfig,
     load_config,
@@ -41,8 +47,10 @@ from offgit.config import (
     validate_host,
     validate_remote_name,
 )
-from offgit.errors import EXIT_INTERNAL, ConfigError, OffgitError
-from offgit.output import Output, Report
+from offgit.errors import EXIT_INTERNAL, ConfigError, OffgitError, UsageError
+from offgit.output import Output, Report, listing_markup, listing_summary, plural
+from offgit.selection import group_directories, parse_selection, size_of
+from offgit.sizes import si_bytes
 from offgit.transport import RpcClient, SSHTransport, Transport
 
 # Tests may install an in-process transport here; never set in production.
@@ -122,24 +130,84 @@ def _g(
     )
 
 
-def _confirm(g: Globals) -> Confirm | None:
+def _confirm(g: Globals, out: Output | None = None) -> Confirm | None:
     if g.json or not sys.stdin.isatty():
         return None
 
     def ask(prompt: str) -> bool:
+        if out is not None:
+            out.end_progress()  # it is drawn again by the next event
         return typer.confirm(prompt, default=False, err=True)
 
     return ask
 
 
+# Above this many files the list is followed by an overview of its directories.
+OVERVIEW_FROM = 25
+
+
+def _chooser(g: Globals, out: Output, *, yes: bool, dry_run: bool) -> Choose:
+    """The ``pull --select`` dialogue, on stderr so stdout keeps only the report."""
+    if g.json or not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise UsageError(
+            "--select needs a terminal" + (" and cannot be combined with --json" if g.json else ""),
+            code="not_interactive",
+            hint="Name what to pull instead: offgit pull PATH... (files, directories, 'globs')",
+        )
+
+    def choose(offer: Offer) -> set[str] | None:
+        err, listing = out.err, offer.listing
+        if offer.notice:
+            err.print(f"[yellow]![/] {escape(offer.notice)}")
+        for line in listing_markup(listing):
+            err.print(line)
+        if len(listing.changes) >= OVERVIEW_FROM and (dirs := group_directories(listing.changes)):
+            err.print("\n[bold]Directories:[/]")
+            for name, count, size in dirs:
+                err.print(f"  {plural(count, 'file'):>10}  {si_bytes(size):<8}  {escape(name)}")
+        err.print(f"\n{escape(listing_summary(listing))}")
+        err.print(
+            "[grey50]Select numbers (1,3,5-9), paths, directories (docs/), globs or all; "
+            "Enter cancels[/]"
+        )
+        while True:
+            text = typer.prompt("Pull", default="", show_default=False, err=True).strip()
+            if not text:
+                return None
+            try:
+                picked = parse_selection(text, listing)
+                problem = offer.problem(picked)
+            except OffgitError as exc:
+                problem = exc.message
+            if problem is None:
+                break
+            err.print(f"[red]✗[/] {escape(problem)}")
+        files = [c for c in listing.changes if c.path in picked]
+        what = f"{plural(len(files), 'file')}, {si_bytes(size_of(files))}"
+        if dry_run or yes:
+            err.print(f"Selected {what}")
+            return picked
+        if offer.replaces:
+            err.print(
+                f"[yellow]![/] This replaces your local {escape(', '.join(offer.replaces))}. The "
+                "exact local bytes are saved in the Git-private recovery folder first."
+            )
+        return picked if typer.confirm(f"Pull {what}?", default=False, err=True) else None
+
+    return choose
+
+
 def _run(g: Globals, command: str, fn: Callable[[Output], Report]) -> None:
     out = Output(json_mode=g.json, no_color=g.no_color, quiet=g.quiet, verbose=g.verbose)
     try:
-        report = fn(out)
+        try:
+            report = fn(out)
+        finally:
+            out.end_progress()
     except OffgitError as exc:
         out.emit_error(command, exc)
         raise typer.Exit(exc.exit_code) from None
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, typer.Abort):  # Abort: Ctrl-C or Ctrl-D at a prompt
         out.emit_error(command, OffgitError("Interrupted", code="interrupted"))
         raise typer.Exit(130) from None
     except Exception as exc:
@@ -152,9 +220,12 @@ def _run(g: Globals, command: str, fn: Callable[[Output], Report]) -> None:
     raise typer.Exit(report.exit_code)
 
 
-def _context(g: Globals):  # type: ignore[no-untyped-def]
-    cfg = load_config()
-    return open_context(cfg, remote=g.remote, transport=TRANSPORT_OVERRIDE)
+def _context(g: Globals, out: Output | None = None, label: str | None = None) -> Context:
+    """``label`` turns on transfer progress for commands that download."""
+    ctx = open_context(load_config(), remote=g.remote, transport=TRANSPORT_OVERRIDE)
+    if out is not None and label is not None:
+        ctx.progress = out.progress(label)
+    return ctx
 
 
 # ---------------------------------------------------------------------------
@@ -174,10 +245,24 @@ def configure(
     server_binary: Annotated[
         str, typer.Option("--server-binary", help="Absolute path of offgitd on the server.")
     ] = DEFAULT_SERVER_BINARY,
-    connect_timeout: Annotated[int, typer.Option("--connect-timeout")] = DEFAULT_CONNECT_TIMEOUT,
+    connect_timeout: Annotated[
+        int, typer.Option("--connect-timeout", help="Seconds to wait for the SSH connection.")
+    ] = DEFAULT_CONNECT_TIMEOUT,
     operation_timeout: Annotated[
-        int, typer.Option("--operation-timeout")
+        int,
+        typer.Option(
+            "--operation-timeout",
+            help="Seconds an upload request may take, or the server may take to start answering.",
+        ),
     ] = DEFAULT_OPERATION_TIMEOUT,
+    stall_timeout: Annotated[
+        int,
+        typer.Option(
+            "--stall-timeout",
+            help="Give up on a download after this many seconds without any data. Slow "
+            "transfers are never cut off. Clients before 0.1.7 reject a config that sets it.",
+        ),
+    ] = DEFAULT_STALL_TIMEOUT,
     device_name: Annotated[
         str | None, typer.Option("--device-name", help="Advisory device label.")
     ] = None,
@@ -209,6 +294,7 @@ def configure(
             identity_file=identity,
             connect_timeout=connect_timeout,
             operation_timeout=operation_timeout,
+            stall_timeout=stall_timeout,
             server_binary=server_binary,
         )
         server.validate()
@@ -231,7 +317,12 @@ def configure(
         report = Report(command="configure", server=host)
         if not no_check:
             transport = TRANSPORT_OVERRIDE or SSHTransport(server)
-            rpc = RpcClient(transport, device=cfg.device_name, timeout=float(operation_timeout))
+            rpc = RpcClient(
+                transport,
+                device=cfg.device_name,
+                timeout=float(operation_timeout),
+                stall_timeout=float(stall_timeout),
+            )
             hello = rpc.call("hello")
             report.add("connection", f"ok: offgitd {hello.get('server_version')}", "ok")
         path = save_config(cfg)
@@ -357,6 +448,18 @@ def push(
 @app.command()
 def pull(
     ctx: typer.Context,
+    paths: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="Pull only these: files, directories (everything below) or quoted globs "
+            "(* stays within a directory, ** does not). Default: everything.",
+            show_default=False,
+        ),
+    ] = None,
+    select: Annotated[
+        bool,
+        typer.Option("--select", help="Show what is new and ask which files to pull."),
+    ] = False,
     dry_run: DryRunOpt = False,
     prefer_remote: Annotated[
         list[str] | None,
@@ -372,15 +475,28 @@ def pull(
     quiet: QuietOpt = False,
     remote: RemoteOpt = None,
 ) -> None:
-    """Download server changes and missing files (never overwrites local-only work)."""
+    """Download server changes and missing files (never overwrites local-only work).
+
+    With PATH... or --select only those files are pulled; a conflict elsewhere does not block
+    them, and everything else stays as it is.
+    """
     g = _g(ctx, json_, no_color, verbose, quiet, remote)
-    _run(
-        g,
-        "pull",
-        lambda out: cmd_pull(
-            _context(g), dry_run=dry_run, prefer_remote=prefer_remote, yes=yes, confirm=_confirm(g)
-        ),
-    )
+
+    def run(out: Output) -> Report:
+        if select and paths:
+            raise UsageError("Use either --select or PATH..., not both", code="usage_error")
+        choose = _chooser(g, out, yes=yes, dry_run=dry_run) if select else None
+        return cmd_pull(
+            _context(g, out, "Pulling"),
+            dry_run=dry_run,
+            prefer_remote=prefer_remote,
+            yes=yes,
+            confirm=_confirm(g, out),
+            paths=paths,
+            choose=choose,
+        )
+
+    _run(g, "pull", run)
 
 
 @app.command()
@@ -399,7 +515,9 @@ def sync(
     _run(
         g,
         "sync",
-        lambda out: cmd_sync(_context(g), dry_run=dry_run, yes=yes, confirm=_confirm(g)),
+        lambda out: cmd_sync(
+            _context(g, out, "Syncing"), dry_run=dry_run, yes=yes, confirm=_confirm(g, out)
+        ),
     )
 
 
@@ -497,15 +615,28 @@ def remove(
 def diff(
     ctx: typer.Context,
     files: Annotated[
-        list[str] | None, typer.Argument(help="Registered files (default: all differing).")
+        list[str] | None,
+        typer.Argument(
+            help="Registered files (default: all differing). With --stat also directories and "
+            "quoted globs."
+        ),
     ] = None,
+    stat: Annotated[
+        bool,
+        typer.Option(
+            "--stat",
+            help="List what the server has that this machine lacks, with sizes; downloads nothing.",
+        ),
+    ] = False,
     json_: JsonOpt = False,
     no_color: NoColorOpt = False,
     remote: RemoteOpt = None,
 ) -> None:
     """Unified diff server -> local (read-only)."""
     g = _g(ctx, json_, no_color, remote=remote)
-    _run(g, "diff", lambda out: cmd_diff(_context(g), list(files or [])))
+    _run(
+        g, "diff", lambda out: (cmd_diff_stat if stat else cmd_diff)(_context(g), list(files or []))
+    )
 
 
 @app.command()

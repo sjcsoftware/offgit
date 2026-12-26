@@ -10,16 +10,22 @@
   of stderr.
 - Both sides reject: documents over 64 MiB, invalid UTF-8, duplicate object keys,
   `NaN`/`Infinity`, unknown or missing fields, wrong types, and non-canonical base64.
-- Client timeouts: `ConnectTimeout` (default 10 s) and an overall operation timeout (default
-  120 s). On overflow or timeout the process is killed.
+- Client timeouts: `ConnectTimeout` (default 10 s). Mutations have an overall operation timeout
+  (default 120 s). Read operations and `blob_get` have no overall limit: the first byte of the
+  response must arrive within the operation timeout, and after that only `stall_timeout`
+  (default 60 s) without a single byte ends the transfer. Activity is tracked per read from the
+  pipe. On overflow or timeout the process is killed.
 - **Streams (v2).** `blob_put` and `blob_get` move file bytes without JSON or base64. The client
   writes one JSON request line (≤ 8 MiB, ending in `\n`).
   - `blob_put`: the client then writes the raw bytes of each listed blob, in order. The server
     answers with one JSON line after reading them.
   - `blob_get`: the server answers with one JSON line, followed by the raw bytes of each blob
     in the order it lists.
-  - The stream timeout is inactivity-based (at least 30 minutes, because the server may re-hash
-    a large partial upload before reading). Dead links are caught by ssh's `ServerAlive` probes.
+  - The `blob_put` timeout is inactivity-based (at least 30 minutes, because the server may
+    re-hash a large partial upload before reading). Dead links are caught by ssh's `ServerAlive`
+    probes.
+  - `pull` and `sync` get all content with `blob_get`. Just before, a `fetch` with an empty
+    `paths` list checks that the project is still at the planned revision (`revision_changed`).
 
 ## Envelope
 

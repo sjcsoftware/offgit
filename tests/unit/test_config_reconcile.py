@@ -55,6 +55,19 @@ def test_unknown_config_keys_rejected(tmp_path: Path) -> None:
         load_config(p)
 
 
+def test_stall_timeout_is_written_only_when_changed(tmp_path: Path) -> None:
+    cfg = Config(server=ServerConfig(host="pi5"))
+    assert "stall_timeout" not in dump_config(cfg)  # older clients reject the key
+    assert cfg.sanitized()["server"]["stall_timeout"] == 60
+    assert cfg.server is not None
+    cfg.server.stall_timeout = 15
+    loaded = load_config(save_config(cfg, tmp_path / "config.toml"))
+    assert loaded.server is not None and loaded.server.stall_timeout == 15
+    for bad in (0, 3601, True, "60"):
+        with pytest.raises(ConfigError):
+            ServerConfig(host="pi5", stall_timeout=bad).validate()  # type: ignore[arg-type]
+
+
 def obs(sha: str | None) -> Observation:
     return Observation("f", exists=sha is not None, sha256=sha)
 

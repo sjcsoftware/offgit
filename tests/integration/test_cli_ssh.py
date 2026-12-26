@@ -203,6 +203,17 @@ def test_configure(tmp_path, fake_ssh, server) -> None:  # type: ignore[no-untyp
     assert "-p" in argv and argv[argv.index("-p") + 1] == "2222"
 
 
+def test_configure_stall_timeout(tmp_path, fake_ssh) -> None:  # type: ignore[no-untyped-def]
+    base = ("configure", "--host", "testpi", "--no-check")
+    assert run_offgit(tmp_path, *base, "--stall-timeout", "0").returncode == 2
+    _, doc = jrun(tmp_path, *base, "--stall-timeout", "20")
+    assert doc["config"]["server"]["stall_timeout"] == 20
+    assert "stall_timeout = 20" in config_path().read_text()
+    _, doc = jrun(tmp_path, *base)
+    assert doc["config"]["server"]["stall_timeout"] == 60
+    assert "stall_timeout" not in config_path().read_text()
+
+
 def test_doctor_and_projects(ws) -> None:  # type: ignore[no-untyped-def]
     run_offgit(ws, "init", "-f", "AGENTS.md")
     proc, doc = jrun(ws, "doctor")

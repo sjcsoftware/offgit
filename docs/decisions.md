@@ -86,6 +86,15 @@ experience > performance.
   registered are skipped rather than refused, so re-running it only registers new files; an
   explicitly named file that is already registered is still refused. Bare arguments to `add` are
   files, except when only `-r` is given, matching `init`.
+- **`pull` streams everything** instead of reading small files from an inline `fetch` response.
+  One path gives exact byte counts, resume for every size and no base64 overhead, at the cost of
+  one extra short request that checks the revision. `diff` keeps the inline path because it must
+  not write to disk for ordinary files.
+- **A stalled download is not retried automatically**, a dropped connection is. Waiting through
+  further silent periods would look like the hang the limit exists to prevent.
+- **Globs in `pull` and `diff --stat`** follow the shell (`*` stays within one directory, `**`
+  crosses them), except that `*` also matches dotfiles, which are common here. A glob that names
+  a directory takes everything below it. Registered paths never contain glob characters.
 - **Every mutating command settles pending requests and recovers journals first.** Read-only
   commands (`status`, `diff`, `list`, `history`, dry runs) only report them and never write.
 - **Full manifest per revision** (simple at ≤ 10,000 paths) rather than deltas. Tombstones keep the
