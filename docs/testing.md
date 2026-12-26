@@ -1,7 +1,7 @@
 # Test report
 
 Report for 0.1.5, run on 2026-12-02. For 0.1.7 (2026-12-26) the suite was run again on macOS with
-Python from uv: 330 passed, 1 skipped (restic not installed), lint, format and mypy clean. The
+Python from uv: 385 passed, 1 skipped (restic not installed), lint, format and mypy clean. The
 progress line was also checked on a pseudo-terminal against a throttled server, and 0.1.7 and
 0.1.6 were run against each other in both client/server directions.
 
@@ -30,7 +30,7 @@ systemd-analyze verify deploy/*.service deploy/*.timer           # only "binary 
 | `unit/test_paths.py` | 33 | path grammar (traversal, absolute, `.git`, NFD, control, glob, backslash, temp marker), collisions (case, prefix), symlinked ancestor/target, FIFO, directory, size cap, nested repository, atomic write modes, hardlink policy |
 | `unit/test_protocol.py` | 33 | duplicate keys, NaN, size cap, UTF-8, malformed/non-canonical base64, wrong hash/size, inline-size cap, 13 invalid request shapes, version mismatch (v1 refused), idempotency digest, limits fit the message cap, stream ops |
 | `unit/test_config_reconcile.py` | 30 | config roundtrip and 0600, option-injection rejection, unknown keys, full three-way table, unregistered states, unsafe precedence, plan directions, named resolution |
-| `unit/test_selection.py` | 55 | files, directories and globs, interactive input (numbers, ranges, quoting, invalid), directory overview, sizes |
+| `unit/test_selection_patterns.py` | 55 | files, directories and globs, interactive input (numbers, ranges, quoting, invalid), directory overview, sizes |
 | `unit/test_progress.py` | 4 | the live line with a fake clock: percent, speed falling to 0, resumed bytes, narrow terminals |
 | `integration/test_git_root.py` | 10 | exact root vs subdirectory, symlinked root alias, not a repo, bare repo, linked worktree git dirs, missing origin and `--remote`, changed remote, ignore via Git (exclude, negation, `.gitignore`), literal pathspecs and `:(magic)`, submodule boundary |
 | `integration/test_sync_flows.py` | 27 | init A, then pull on B (different path, SSH vs HTTPS) with exact bytes and clean `git status`; init refusals; `init -r DIR` selects only ignored, untracked regular files (tracked files and symlinks left out) and its refusals; `add -r DIR` skips already-registered files, re-run adds only new ones, and its refusals; same-basename isolation; empty/CRLF/binary/Unicode; no-op push sends nothing; A↔B edit cycle; push never downloads, pull never uploads; disjoint `sync`; same-file conflict blocks everything; first-use conflict; status/diff/dry-run never write; diff output; missing restored, not deleted; add/remove/discovery/re-add; unregistered-modified; history and restore as a new revision; `--prefer-local`/`--prefer-remote` with confirmation and recovery copies; symlink and missing-ignore-rule refusals; formerly-ignored-now-tracked; no unintended files; epoch change and rebaseline; lost state; metadata invisible to Git |
